@@ -359,6 +359,40 @@ void GfxCanvas::drawArc(int16_t cx, int16_t cy, int16_t r_outer, int16_t r_inner
              cap_r, color);
 }
 
+void GfxCanvas::drawThickLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t thickness, uint16_t color) {
+  if (thickness <= 1) {
+    int16_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+    int16_t dy = (y1 >= y0) ? -(y1 - y0) : -(y0 - y1);
+    int16_t sx = (x0 < x1) ? 1 : -1;
+    int16_t sy = (y0 < y1) ? 1 : -1;
+    int16_t err = dx + dy;
+    while (true) {
+      setPixel(x0, y0, color);
+      if (x0 == x1 && y0 == y1) break;
+      int16_t e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+    return;
+  }
+  int16_t dx = x1 - x0;
+  int16_t dy = y1 - y0;
+  int16_t adx = (dx >= 0) ? dx : -dx;
+  int16_t ady = (dy >= 0) ? dy : -dy;
+  int16_t steps = (adx >= ady) ? adx : ady;
+  int16_t r = thickness / 2;
+  if (r < 1) r = 1;
+  if (steps == 0) {
+    fillCircle(x0, y0, r, color);
+    return;
+  }
+  for (int16_t i = 0; i <= steps; ++i) {
+    int16_t px = (int16_t)(x0 + ((int32_t)dx * i) / steps);
+    int16_t py = (int16_t)(y0 + ((int32_t)dy * i) / steps);
+    fillCircle(px, py, r, color);
+  }
+}
+
 static const uint8_t *lookupGlyphBitmap(uint16_t cp) {
   if (cp >= 0x0410 && cp <= 0x042F) return FONT5X7_CYR[cp - 0x0410];
   if (cp >= 0x0430 && cp <= 0x044F) return FONT5X7_CYR[cp - 0x0430];
@@ -581,6 +615,15 @@ void GfxCanvas::drawBigTime(int16_t cx, int16_t cy, uint8_t mm, uint8_t ss, uint
   drawBigDigit(x_sec + dw + gap, y0, dw, dh, dt, ss % 10, color);
 }
 
+void GfxCanvas::drawBigNumber2(int16_t cx, int16_t cy, uint8_t val, int16_t dw, int16_t dh,
+                               int16_t dt, int16_t gap, uint16_t color) {
+  int16_t total_w = 2 * dw + gap;
+  int16_t x0 = cx - total_w / 2;
+  int16_t y0 = cy - dh / 2;
+  drawBigDigit(x0, y0, dw, dh, dt, (val / 10) % 10, color);
+  drawBigDigit(x0 + dw + gap, y0, dw, dh, dt, val % 10, color);
+}
+
 void GfxCanvas::drawBatteryIcon(int16_t x, int16_t y, int16_t w, int16_t h,
                                 uint8_t pct, bool charging, bool usb_only) {
   if (w < 14 || h < 8) return;
@@ -621,4 +664,113 @@ void GfxCanvas::drawBatteryIcon(int16_t x, int16_t y, int16_t w, int16_t h,
     fillRect(cx - 4, cy - 1, 9, 3, bolt);
     fillRect(cx - 1, cy - 4, 3, 9, bolt);
   }
+}
+
+void GfxCanvas::drawWeatherIcon(int16_t cx, int16_t cy, uint8_t icon_code, int16_t size) {
+  int16_t s = (size < 14) ? 14 : size;
+  uint16_t sun_col = rgb565(255, 205, 55);
+  uint16_t cloud_col = rgb565(198, 214, 232);
+  uint16_t cloud_dark = rgb565(132, 152, 178);
+  uint16_t rain_col = rgb565(80, 185, 255);
+  uint16_t snow_col = rgb565(225, 240, 255);
+
+  if (icon_code == 0) {
+    int16_t sr = (int16_t)(s * 30 / 100);
+    if (sr < 4) sr = 4;
+    fillCircle(cx, cy, sr, sun_col);
+    int16_t r0 = sr + 3;
+    int16_t r1 = sr + (s >= 22 ? 6 : 4);
+    for (int i = 0; i < 8; ++i) {
+      float a = (float)i * 0.78539816f;
+      int16_t x0 = cx + (int16_t)roundf(cosf(a) * r0);
+      int16_t y0 = cy + (int16_t)roundf(sinf(a) * r0);
+      int16_t x1 = cx + (int16_t)roundf(cosf(a) * r1);
+      int16_t y1 = cy + (int16_t)roundf(sinf(a) * r1);
+      drawThickLine(x0, y0, x1, y1, 2, sun_col);
+    }
+    return;
+  }
+
+  int16_t cl_y = (icon_code == 2 || icon_code == 3 || icon_code == 5) ? (cy - 2) : (cy + 2);
+  if (icon_code == 1) {
+    fillCircle(cx - s / 4, cy - s / 4, s / 4, sun_col);
+  }
+  uint16_t cc = (icon_code == 3 || icon_code == 5) ? cloud_dark : cloud_col;
+  int16_t br = s / 4;
+  if (br < 4) br = 4;
+  fillCircle(cx - br, cl_y + 2, br - 1, cc);
+  fillCircle(cx, cl_y - 2, br + 1, cc);
+  fillCircle(cx + br, cl_y + 2, br - 1, cc);
+  fillRoundRect(cx - br - (br - 1), cl_y, (br + (br - 1)) * 2, br + 1, br / 2, cc);
+
+  if (icon_code == 3 || icon_code == 5) {
+    int16_t dy = cl_y + br + 3;
+    drawThickLine(cx - 6, dy, cx - 8, dy + 4, 2, rain_col);
+    drawThickLine(cx, dy + 1, cx - 2, dy + 5, 2, rain_col);
+    drawThickLine(cx + 6, dy, cx + 4, dy + 4, 2, rain_col);
+    if (icon_code == 5) {
+      fillTriangle(cx + 1, cl_y + 2, cx - 3, cl_y + 9, cx + 2, cl_y + 9, sun_col);
+      fillTriangle(cx - 1, cl_y + 8, cx + 4, cl_y + 8, cx - 2, cl_y + 15, sun_col);
+    }
+  } else if (icon_code == 2) {
+    int16_t dy = cl_y + br + 4;
+    fillCircle(cx - 6, dy, 2, snow_col);
+    fillCircle(cx, dy + 2, 2, snow_col);
+    fillCircle(cx + 6, dy, 2, snow_col);
+  }
+}
+
+void GfxCanvas::drawBellIcon(int16_t cx, int16_t cy, uint16_t color) {
+  fillCircle(cx, cy - 11, 2, color);
+  fillCircle(cx, cy - 3, 7, color);
+  fillRect(cx - 7, cy - 3, 15, 8, color);
+  fillRoundRect(cx - 10, cy + 4, 21, 4, 2, color);
+  fillCircle(cx, cy + 10, 3, color);
+}
+
+void GfxCanvas::drawSpeakerIcon(int16_t cx, int16_t cy, uint8_t level, uint16_t color) {
+  fillRoundRect(cx - 11, cy - 4, 6, 9, 1, color);
+  fillTriangle(cx - 7, cy - 4, cx - 7, cy + 4, cx, cy - 10, color);
+  fillTriangle(cx - 7, cy + 4, cx, cy - 10, cx, cy + 10, color);
+  if (level == 0) {
+    uint16_t xcol = rgb565(255, 95, 110);
+    drawThickLine(cx + 4, cy - 5, cx + 11, cy + 5, 2, xcol);
+    drawThickLine(cx + 11, cy - 5, cx + 4, cy + 5, 2, xcol);
+  } else {
+    if (level >= 1) drawArc(cx + 1, cy, 7, 5, 48.0f, 132.0f, color);
+    if (level >= 2) drawArc(cx + 1, cy, 11, 9, 44.0f, 136.0f, color);
+    if (level >= 3) drawArc(cx + 1, cy, 15, 13, 40.0f, 140.0f, color);
+  }
+}
+
+void GfxCanvas::drawMoonIcon(int16_t cx, int16_t cy, uint16_t color, uint16_t bg_color) {
+  fillCircle(cx, cy, 11, color);
+  fillCircle(cx + 5, cy - 4, 9, bg_color);
+}
+
+void GfxCanvas::drawBluetoothIcon(int16_t cx, int16_t cy, uint16_t color) {
+  drawThickLine(cx, cy - 11, cx, cy + 11, 2, color);
+  drawThickLine(cx, cy - 11, cx + 6, cy - 5, 2, color);
+  drawThickLine(cx + 6, cy - 5, cx - 6, cy + 5, 2, color);
+  drawThickLine(cx, cy + 11, cx + 6, cy + 5, 2, color);
+  drawThickLine(cx + 6, cy + 5, cx - 6, cy - 5, 2, color);
+}
+
+void GfxCanvas::drawPhoneIcon(int16_t cx, int16_t cy, uint16_t color, bool ringing) {
+  drawRoundRect(cx - 7, cy - 12, 15, 24, 3, color);
+  drawRoundRect(cx - 6, cy - 11, 13, 22, 2, color);
+  fillRect(cx - 3, cy - 9, 7, 2, color);
+  fillCircle(cx, cy + 8, 2, color);
+  if (ringing) {
+    drawArc(cx, cy, 14, 12, 55.0f, 125.0f, color);
+    drawArc(cx, cy, 14, 12, 235.0f, 305.0f, color);
+  }
+}
+
+void GfxCanvas::drawNoteIcon(int16_t cx, int16_t cy, uint16_t color) {
+  fillCircle(cx - 6, cy + 6, 4, color);
+  fillCircle(cx + 6, cy + 4, 4, color);
+  fillRect(cx - 3, cy - 9, 3, 15, color);
+  fillRect(cx + 9, cy - 11, 3, 15, color);
+  drawThickLine(cx - 2, cy - 9, cx + 10, cy - 11, 3, color);
 }

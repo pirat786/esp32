@@ -98,6 +98,15 @@ uint8_t ble_get_popup_index(void);
 /** Return number of stored notifications in history (0..BLE_NOTIF_HISTORY_MAX). */
 uint8_t ble_get_history_count(void);
 
+/** Return number of unread notifications (cleared when dismissed/marked read). */
+uint8_t ble_get_unread_count(void);
+
+/** Mark all stored notifications as read (clears unread badge without wiping history). */
+void ble_mark_all_read(void);
+
+/** Clear notification history, unread count, and dismiss active popup. */
+void ble_clear_notifications(void);
+
 /** Copy stored notification at age_idx (0 = newest) into out; returns true if valid. */
 bool ble_get_notification(uint8_t age_idx, BleNotification &out);
 

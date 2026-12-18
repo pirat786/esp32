@@ -52,6 +52,9 @@ public:
   void drawArc(int16_t cx, int16_t cy, int16_t r_outer, int16_t r_inner,
                float start_deg, float end_deg, uint16_t color);
 
+  /** Draw rounded-cap line segment with given pixel thickness. */
+  void drawThickLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t thickness, uint16_t color);
+
   int16_t measureTextWidth(const char *str, uint8_t scale) const;
   void drawCodepoint(int16_t x, int16_t y, uint16_t cp, uint16_t color, uint8_t scale);
   void drawText(int16_t x, int16_t y, const char *str, uint16_t color, uint8_t scale);
@@ -64,9 +67,21 @@ public:
   /** Draw large crisp 7-segment MM:SS digits centered at (cx, cy). */
   void drawBigTime(int16_t cx, int16_t cy, uint8_t mm, uint8_t ss, uint16_t color, bool show_colon);
 
+  /** Draw 2-digit 7-segment number centered at (cx, cy) with custom geometry. */
+  void drawBigNumber2(int16_t cx, int16_t cy, uint8_t val, int16_t dw, int16_t dh, int16_t dt, int16_t gap, uint16_t color);
+
   /** Draw rounded battery icon with proportional fill bar and charging/USB styling. */
   void drawBatteryIcon(int16_t x, int16_t y, int16_t w, int16_t h,
                        uint8_t pct, bool charging, bool usb_only);
+
+  /** Crisp vector icons sized for 466x466 round AMOLED UI. */
+  void drawWeatherIcon(int16_t cx, int16_t cy, uint8_t icon_code, int16_t size);
+  void drawBellIcon(int16_t cx, int16_t cy, uint16_t color);
+  void drawSpeakerIcon(int16_t cx, int16_t cy, uint8_t level, uint16_t color);
+  void drawMoonIcon(int16_t cx, int16_t cy, uint16_t color, uint16_t bg_color);
+  void drawBluetoothIcon(int16_t cx, int16_t cy, uint16_t color);
+  void drawPhoneIcon(int16_t cx, int16_t cy, uint16_t color, bool ringing);
+  void drawNoteIcon(int16_t cx, int16_t cy, uint16_t color);
 
 private:
   uint16_t *_buf;

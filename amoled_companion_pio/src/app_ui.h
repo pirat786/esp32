@@ -92,6 +92,7 @@ private:
 
   // Screen 4: Brightness Dial & Settings
   bool _dial_dragging = false;
+  uint8_t _clock_style = 0;       // 0 = Dashboard, 1 = Analog, 2 = Giant stacked
   uint8_t _clock_metric_page = 0; // 0 = Battery & runtime, 1 = System metrics
 
   // Double-buffer sync & dirty-region tracking
@@ -100,6 +101,8 @@ private:
   uint8_t _last_status_pct = 255;
   PowerState _last_status_pstate = PowerState::USB_ONLY;
   uint32_t _last_eyes_weather_ver = 0;
+  uint32_t _last_eyes_music_ver = 0xFFFFFFFFu;
+  uint8_t _last_eyes_hcnt = 255;
 
   uint32_t _last_timer_sec_i = 0xFFFFFFFFu;
   bool _last_timer_colon = false;
@@ -139,6 +142,8 @@ private:
   uint16_t _last_clock_mv = 0xFFFFu;
   PowerState _last_clock_pstate = PowerState::USB_ONLY;
   uint8_t _last_clock_metric_page = 255;
+  uint8_t _last_clock_style = 255;
+  uint8_t _last_clock_hcnt = 255;
   uint8_t _last_phone_bat_pct = 255;
   bool _last_phone_bat_chg = false;
   bool _last_clock_pressed = false;
@@ -162,10 +167,10 @@ private:
   bool handleBottomNavTap(int16_t x, int16_t y);
   bool handleTopStatusTap(int16_t x, int16_t y, uint32_t now_ms);
 
-  void updateEyes(float dt_sec, const TouchState &touch, bool tap_event);
+  void updateEyes(float dt_sec, uint32_t now_ms, const TouchState &touch, bool tap_event, int16_t tap_x, int16_t tap_y);
   void updateTimer(float dt_sec, uint32_t now_ms, const TouchState &touch, bool just_released, bool tap_event, int16_t tx, int16_t ty);
   void updateMedia(float dt_sec, uint32_t now_ms, const TouchState &touch, bool just_released, bool tap_event, int16_t tx, int16_t ty);
-  void updateClock(bool tap_event, int16_t tap_x, int16_t tap_y);
+  void updateClock(uint32_t now_ms, bool tap_event, int16_t tap_x, int16_t tap_y);
   void updateSettings(uint32_t now_ms, const TouchState &touch, bool just_released, bool tap_event, int16_t tap_x, int16_t tap_y);
 
   void renderEyes(GfxCanvas &canvas, bool full_frame, uint32_t now_ms);

@@ -30,6 +30,7 @@ struct PendingNotif {
 static BleNotification s_notif_hist[BLE_NOTIF_HISTORY_MAX] = {};
 static uint8_t s_notif_head = 0;   // Next write slot
 static uint8_t s_notif_stored = 0; // Count up to BLE_NOTIF_HISTORY_MAX
+static uint8_t s_unread_count = 0;
 static uint8_t s_popup_age_idx = 0;
 static uint32_t s_popup_until_ms = 0;
 static uint32_t s_notif_count = 0;
@@ -519,6 +520,9 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
       if (s_notif_stored < BLE_NOTIF_HISTORY_MAX) {
         s_notif_stored++;
       }
+      if (s_unread_count < BLE_NOTIF_HISTORY_MAX) {
+        s_unread_count++;
+      }
       s_popup_age_idx = 0;
       s_popup_until_ms = now_ms + 8000UL;
       s_notif_count++;
@@ -641,6 +645,31 @@ bool ble_has_active_popup(uint32_t now_ms) {
 
 void ble_dismiss_popup(void) {
   portENTER_CRITICAL(&s_ble_mux);
+  s_popup_until_ms = 0;
+  s_unread_count = 0;
+  portEXIT_CRITICAL(&s_ble_mux);
+}
+
+uint8_t ble_get_unread_count(void) {
+  uint8_t cnt = 0;
+  portENTER_CRITICAL(&s_ble_mux);
+  cnt = s_unread_count;
+  portEXIT_CRITICAL(&s_ble_mux);
+  return cnt;
+}
+
+void ble_mark_all_read(void) {
+  portENTER_CRITICAL(&s_ble_mux);
+  s_unread_count = 0;
+  portEXIT_CRITICAL(&s_ble_mux);
+}
+
+void ble_clear_notifications(void) {
+  portENTER_CRITICAL(&s_ble_mux);
+  s_notif_head = 0;
+  s_notif_stored = 0;
+  s_unread_count = 0;
+  s_popup_age_idx = 0;
   s_popup_until_ms = 0;
   portEXIT_CRITICAL(&s_ble_mux);
 }

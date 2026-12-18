@@ -108,6 +108,7 @@ bool AppUI::init() {
   _sleep_idx = sidx;
 
   _mood = (uint8_t)(bsp_nvs_get_u8("mood", 0) % 5);
+  _clock_style = (uint8_t)(bsp_nvs_get_u8("clk_sty", 0) % 3);
 
   uint8_t t0 = bsp_nvs_get_u8("tmr0", 25);
   uint8_t t1 = bsp_nvs_get_u8("tmr1", 5);
@@ -195,19 +196,18 @@ void AppUI::setScreen(ScreenId s) {
 }
 
 bool AppUI::handleBottomNavTap(int16_t x, int16_t y) {
-  if (y < 376 || y > 452) return false;
-
-  if (hitRect(x, y, 82, 376, 80, 74)) {
+  if (y < 426 || y > 465) return false;
+  if (x < 185) {
     switchScreen(-1);
     return true;
   }
-  if (hitRect(x, y, 304, 376, 80, 74)) {
+  if (x > 281) {
     switchScreen(1);
     return true;
   }
   for (int i = 0; i < (int)ScreenId::COUNT; ++i) {
-    int16_t dx = 177 + i * 28;
-    if (hitRect(x, y, dx - 14, 382, 28, 62)) {
+    int16_t dx = 193 + i * 20;
+    if (x >= dx - 10 && x <= dx + 10) {
       setScreen((ScreenId)i);
       return true;
     }
@@ -231,7 +231,7 @@ static void saveTimerNvs(uint8_t mode, float sec) {
 
 bool AppUI::handleTopStatusTap(int16_t x, int16_t y, uint32_t now_ms) {
   if (_screen == ScreenId::CLOCK || _screen == ScreenId::SETTINGS) return false;
-  if (!hitRect(x, y, 108, 44, 250, 52)) return false;
+  if (!hitRect(x, y, 108, 32, 250, 50)) return false;
   if (x >= 262) {
     setScreen((_timer_running || _timer_alarm_active) ? ScreenId::TIMER : ScreenId::CLOCK);
     return true;
@@ -285,7 +285,7 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
   if (_power_mode != DisplayPowerMode::ON) {
     _last_touch = {};
     TouchState no_touch = {};
-    updateEyes(dt_sec, no_touch, false);
+    updateEyes(dt_sec, now_ms, no_touch, false, 0, 0);
     updateTimer(dt_sec, now_ms, no_touch, false, false, 0, 0);
 
     if (touch.pressed || wake_trigger || _timer_alarm_active) {
@@ -317,7 +317,7 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
   if (_wake_swallow_touch) {
     _last_touch = {};
     TouchState no_touch = {};
-    updateEyes(dt_sec, no_touch, false);
+    updateEyes(dt_sec, now_ms, no_touch, false, 0, 0);
     updateTimer(dt_sec, now_ms, no_touch, false, false, 0, 0);
     if (!touch.pressed) {
       _wake_swallow_touch = false;
@@ -392,12 +392,24 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
       _tap_handled_on_press = true;
     } else if (popup_active) {
       uint8_t hcnt = ble_get_history_count();
-      if (hcnt > 1 && hitRect(touch.x, touch.y, 64, 298, 92, 58)) {
-        ble_step_popup(-1, now_ms);
-      } else if (hcnt > 1 && hitRect(touch.x, touch.y, 310, 298, 92, 58)) {
-        ble_step_popup(1, now_ms);
+      if (hcnt > 1) {
+        if (hitRect(touch.x, touch.y, 70, 320, 72, 60)) {
+          ble_step_popup(-1, now_ms);
+        } else if (hitRect(touch.x, touch.y, 324, 320, 72, 60)) {
+          ble_step_popup(1, now_ms);
+        } else if (hitRect(touch.x, touch.y, 146, 320, 174, 60)) {
+          ble_clear_notifications();
+          audio_play(SoundId::CLICK);
+        } else {
+          ble_dismiss_popup();
+        }
       } else {
-        ble_dismiss_popup();
+        if (hitRect(touch.x, touch.y, 92, 320, 138, 60)) {
+          ble_clear_notifications();
+          audio_play(SoundId::CLICK);
+        } else {
+          ble_dismiss_popup();
+        }
       }
       requestFullRedraw();
       _swipe_consumed = true;
@@ -444,9 +456,8 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
     } else if (!_swipe_consumed) {
       BleWeather w = {};
       bool has_w = ble_get_weather(w);
-      if (has_w && ((_screen == ScreenId::EYES && hitRect(touch.tap_x, touch.tap_y, 70, 326, 326, 38)) ||
-                    (_screen == ScreenId::MEDIA && !_media_vol_dragging && hitRect(touch.tap_x, touch.tap_y, 70, 96, 326, 30)) ||
-                    (_screen == ScreenId::CLOCK && hitRect(touch.tap_x, touch.tap_y, 70, 218, 326, 36)))) {
+      if (has_w && _screen == ScreenId::MEDIA && !_media_vol_dragging &&
+          hitRect(touch.tap_x, touch.tap_y, 70, 84, 326, 28)) {
         _weather_popup = true;
         audio_play(SoundId::CLICK);
         requestFullRedraw();
@@ -461,7 +472,7 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
 
   switch (_screen) {
     case ScreenId::EYES:
-      updateEyes(dt_sec, touch, quick_tap);
+      updateEyes(dt_sec, now_ms, touch, quick_tap, tap_x, tap_y);
       updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
       break;
     case ScreenId::TIMER:
@@ -473,7 +484,7 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
       break;
     case ScreenId::CLOCK:
       updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
-      updateClock(quick_tap, tap_x, tap_y);
+      updateClock(now_ms, quick_tap, tap_x, tap_y);
       break;
     case ScreenId::SETTINGS:
       updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
@@ -536,8 +547,18 @@ uint16_t AppUI::recommendedFrameDelayMs(uint32_t now_ms) const {
     return 16;
   }
   switch (_screen) {
-    case ScreenId::EYES:
-      return eyesAnimating() ? 25 : 200;
+    case ScreenId::EYES: {
+      bool eye_motion = _last_touch.pressed ||
+                        fabsf(_gaze_x - _target_gaze_x) >= 0.25f ||
+                        fabsf(_gaze_y - _target_gaze_y) >= 0.25f ||
+                        (_bounce_amt > 0.01f) || (_blink_amt > 0.01f);
+      if (eye_motion) return 25;
+      BleMusic m = {};
+      if (ble_get_music(m) && m.playing) return 25;
+      BleWeather w = {};
+      if (ble_get_weather(w) && (w.icon == 2 || w.icon == 3 || w.icon == 5)) return 65;
+      return 200;
+    }
     case ScreenId::TIMER:
       return (_timer_mode == 2 && _timer_running) ? 50 : 200;
     case ScreenId::MEDIA: {
@@ -549,7 +570,7 @@ uint16_t AppUI::recommendedFrameDelayMs(uint32_t now_ms) const {
   }
 }
 
-void AppUI::updateEyes(float dt_sec, const TouchState &touch, bool tap_event) {
+void AppUI::updateEyes(float dt_sec, uint32_t now_ms, const TouchState &touch, bool tap_event, int16_t tap_x, int16_t tap_y) {
   if (touch.pressed && !_swipe_consumed) {
     float nx = (float)(touch.x - 233) / 170.0f;
     float ny = (float)(touch.y - 210) / 170.0f;
@@ -573,6 +594,25 @@ void AppUI::updateEyes(float dt_sec, const TouchState &touch, bool tap_event) {
   }
 
   if (tap_event) {
+    if (hitRect(tap_x, tap_y, 80, 328, 148, 62)) {
+      BleWeather w = {};
+      if (ble_get_weather(w)) {
+        _weather_popup = true;
+        audio_play(SoundId::CLICK);
+        requestFullRedraw();
+        return;
+      }
+    } else if (hitRect(tap_x, tap_y, 238, 328, 148, 62)) {
+      BleMusic m = {};
+      if (ble_get_music(m) && m.playing) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::MEDIA);
+        return;
+      }
+      audio_play(SoundId::CLICK);
+      setScreen(ScreenId::CLOCK);
+      return;
+    }
     _mood = (_mood + 1) % 5;
     _bounce_amt = 1.0f;
     bsp_nvs_set_u8("mood", _mood);
@@ -833,13 +873,13 @@ void AppUI::updateMedia(float dt_sec, uint32_t now_ms, const TouchState &touch, 
 
   if (!tap_event) return;
 
-  if (hitRect(tx, ty, 92, 246, 72, 72)) {
+  if (hitRect(tx, ty, 82, 258, 72, 72)) {
     ble_send_music_cmd(BleMusicCmd::PREV);
     _media_flash_btn = 1;
     _media_flash_until_ms = now_ms + 160;
     audio_play(SoundId::CLICK);
     requestFullRedraw();
-  } else if (hitRect(tx, ty, 191, 240, 84, 84)) {
+  } else if (hitRect(tx, ty, 187, 248, 92, 92)) {
     BleMusic m = {};
     if (ble_get_music(m)) {
       ble_send_music_cmd(m.playing ? BleMusicCmd::PAUSE : BleMusicCmd::PLAY);
@@ -850,13 +890,13 @@ void AppUI::updateMedia(float dt_sec, uint32_t now_ms, const TouchState &touch, 
     _media_flash_until_ms = now_ms + 160;
     audio_play(SoundId::CLICK);
     requestFullRedraw();
-  } else if (hitRect(tx, ty, 302, 246, 72, 72)) {
+  } else if (hitRect(tx, ty, 312, 258, 72, 72)) {
     ble_send_music_cmd(BleMusicCmd::NEXT);
     _media_flash_btn = 3;
     _media_flash_until_ms = now_ms + 160;
     audio_play(SoundId::CLICK);
     requestFullRedraw();
-  } else if (hitRect(tx, ty, 150, 328, 166, 46)) {
+  } else if (hitRect(tx, ty, 112, 350, 242, 56)) {
     ble_send_music_cmd(BleMusicCmd::VOL_MUTE);
     _media_flash_btn = 4;
     _media_flash_until_ms = now_ms + 180;
@@ -865,24 +905,114 @@ void AppUI::updateMedia(float dt_sec, uint32_t now_ms, const TouchState &touch, 
   }
 }
 
-void AppUI::updateClock(bool tap_event, int16_t tap_x, int16_t tap_y) {
+void AppUI::updateClock(uint32_t now_ms, bool tap_event, int16_t tap_x, int16_t tap_y) {
   if (!tap_event) return;
-  if (hitRect(tap_x, tap_y, 70, 250, 326, 84)) {
-    _clock_metric_page = (uint8_t)((_clock_metric_page + 1) % 2);
-    audio_play(SoundId::CLICK);
-    requestFullRedraw();
-    return;
-  }
-  if (hitRect(tap_x, tap_y, 90, 334, 286, 36)) {
-    if (_timer_running) {
+  uint8_t hcnt = ble_get_history_count();
+  BleWeather w = {};
+  bool has_w = ble_get_weather(w);
+  BleMusic m = {};
+  bool m_play = ble_get_music(m) && m.playing;
+
+  if (_clock_style == 0) {
+    if (hitRect(tap_x, tap_y, 78, 204, 96, 96) && has_w) {
+      _weather_popup = true;
       audio_play(SoundId::CLICK);
-      setScreen(ScreenId::TIMER);
-    } else {
-      BleMusic m = {};
-      if (ble_get_music(m) && m.playing) {
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 185, 204, 96, 96)) {
+      _clock_metric_page = (uint8_t)((_clock_metric_page + 1) % 2);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 292, 204, 96, 96)) {
+      if (hcnt > 0) {
+        ble_show_notification_popup(now_ms, 0);
+        audio_play(SoundId::CLICK);
+        requestFullRedraw();
+      } else if (m_play) {
         audio_play(SoundId::CLICK);
         setScreen(ScreenId::MEDIA);
       }
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 90, 314, 286, 58)) {
+      if (_timer_running) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::TIMER);
+      } else if (m_play) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::MEDIA);
+      } else {
+        _clock_metric_page = (uint8_t)((_clock_metric_page + 1) % 2);
+        audio_play(SoundId::CLICK);
+        requestFullRedraw();
+      }
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 88, 86, 290, 112)) {
+      _clock_style = (uint8_t)((_clock_style + 1) % 3);
+      bsp_nvs_set_u8("clk_sty", _clock_style);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+  } else if (_clock_style == 1) {
+    if (hitRect(tap_x, tap_y, 120, 56, 226, 52) && has_w) {
+      _weather_popup = true;
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 96, 193, 80, 80)) {
+      _clock_metric_page = (uint8_t)((_clock_metric_page + 1) % 2);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 290, 193, 80, 80) && hcnt > 0) {
+      ble_show_notification_popup(now_ms, 0);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 168, 168, 130, 130) || hitRect(tap_x, tap_y, 165, 320, 135, 46)) {
+      _clock_style = (uint8_t)((_clock_style + 1) % 3);
+      bsp_nvs_set_u8("clk_sty", _clock_style);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+  } else {
+    if (hitRect(tap_x, tap_y, 110, 36, 246, 44) && has_w) {
+      _weather_popup = true;
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 345, 195, 75, 80) && hcnt > 0) {
+      ble_show_notification_popup(now_ms, 0);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 90, 356, 286, 46)) {
+      if (_timer_running) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::TIMER);
+      } else if (m_play) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::MEDIA);
+      }
+      return;
+    }
+    if (hitRect(tap_x, tap_y, 145, 88, 175, 262)) {
+      _clock_style = (uint8_t)((_clock_style + 1) % 3);
+      bsp_nvs_set_u8("clk_sty", _clock_style);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
     }
   }
 }
@@ -894,8 +1024,8 @@ void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_r
   }
 
   if (tap_event) {
-    // Top-left: ЗВУК (83, 174, 144, 60)
-    if (hitRect(tap_x, tap_y, 83, 174, 144, 60)) {
+    // Top-left: ЗВУК (82, 158, 146, 72)
+    if (hitRect(tap_x, tap_y, 82, 158, 146, 72)) {
       uint8_t next = (uint8_t)((audio_get_volume_level() + 1) % 4);
       audio_set_volume_level(next);
       if (next > 0) {
@@ -904,16 +1034,16 @@ void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_r
       requestFullRedraw();
       return;
     }
-    // Top-right: СОН ЭКРАНА (239, 174, 144, 60)
-    if (hitRect(tap_x, tap_y, 239, 174, 144, 60)) {
+    // Top-right: СОН (238, 158, 146, 72)
+    if (hitRect(tap_x, tap_y, 238, 158, 146, 72)) {
       _sleep_idx = (uint8_t)((_sleep_idx + 1) % 5);
       bsp_nvs_set_u8("sleep_idx", _sleep_idx);
       audio_play(SoundId::CLICK);
       requestFullRedraw();
       return;
     }
-    // Bottom-left: BT / УВЕДОМЛ (83, 246, 144, 60)
-    if (hitRect(tap_x, tap_y, 83, 246, 144, 60)) {
+    // Bottom-left: BT / УВЕДОМЛ (82, 240, 146, 72)
+    if (hitRect(tap_x, tap_y, 82, 240, 146, 72)) {
       if (ble_get_history_count() > 0) {
         ble_show_notification_popup(now_ms, 0);
         requestFullRedraw();
@@ -923,11 +1053,22 @@ void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_r
       }
       return;
     }
-    // Bottom-right: НАЙТИ ТЕЛ (239, 246, 144, 60)
-    if (hitRect(tap_x, tap_y, 239, 246, 144, 60)) {
+    // Bottom-right: НАЙТИ ТЕЛ (238, 240, 146, 72)
+    if (hitRect(tap_x, tap_y, 238, 240, 146, 72)) {
       ble_toggle_find_phone();
       audio_play(SoundId::CLICK);
       requestFullRedraw();
+      return;
+    }
+    // Row 3: ПОГАСИТЬ (128, 324, 210, 50)
+    if (hitRect(tap_x, tap_y, 128, 324, 210, 50)) {
+      _power_mode = DisplayPowerMode::PANEL_OFF;
+      _panel_off_ms = now_ms;
+      _dial_dragging = false;
+      _wake_swallow_touch = true;
+      bsp_set_idle_dim(false);
+      bsp_set_low_power_cpu(true);
+      bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
       return;
     }
   }
@@ -1025,29 +1166,6 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   }
 
   if (popup_active) {
-    switch (_screen) {
-      case ScreenId::EYES:
-        renderEyes(canvas, true, now_ms);
-        renderTopStatus(canvas);
-        break;
-      case ScreenId::TIMER:
-        renderTimer(canvas, now_ms);
-        renderTopStatus(canvas);
-        break;
-      case ScreenId::MEDIA:
-        renderMedia(canvas, now_ms);
-        renderTopStatus(canvas);
-        break;
-      case ScreenId::CLOCK:
-        renderClock(canvas, true);
-        break;
-      case ScreenId::SETTINGS:
-        renderSettings(canvas);
-        break;
-      default:
-        canvas.clear(0);
-        break;
-    }
     renderNotificationPopup(canvas);
     renderBottomNav(canvas);
     if (_full_redraw_frames > 0) _full_redraw_frames--;
@@ -1057,8 +1175,12 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   switch (_screen) {
     case ScreenId::EYES: {
       uint32_t wver = ble_get_weather_version();
-      if (wver != _last_eyes_weather_ver) {
+      uint32_t mver = ble_get_music_version();
+      uint8_t hcnt = ble_get_history_count();
+      if (wver != _last_eyes_weather_ver || mver != _last_eyes_music_ver || hcnt != _last_eyes_hcnt) {
         _last_eyes_weather_ver = wver;
+        _last_eyes_music_ver = mver;
+        _last_eyes_hcnt = hcnt;
         requestFullRedraw();
       }
       if (_full_redraw_frames > 0) {
@@ -1072,12 +1194,12 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       if (eyesAnimating()) {
         _eyes_settle_frames = 2;
         renderEyes(canvas, false, now_ms);
-        return { 128, 312 };
+        return { 118, 318 };
       }
       if (_eyes_settle_frames > 0) {
         _eyes_settle_frames--;
         renderEyes(canvas, false, now_ms);
-        return { 128, 312 };
+        return { 118, 318 };
       }
       return { 0, 0 };
     }
@@ -1126,8 +1248,8 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       BleMusic m = {};
       bool has_m = ble_get_music(m);
       bool animated = has_m && (m.playing ||
-                                canvas.measureTextWidth(m.title, 2) > 282 ||
-                                canvas.measureTextWidth(m.artist, 2) > 282);
+                                canvas.measureTextWidth(m.title, 2) > 238 ||
+                                canvas.measureTextWidth(m.artist, 2) > 238);
       if (mver != _last_media_music_ver || wver != _last_media_weather_ver ||
           _media_vol_pct != _last_media_vol || _media_flash_btn != _last_media_flash ||
           _media_vol_dragging || _last_touch.pressed != _last_media_pressed ||
@@ -1151,7 +1273,7 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       }
       if (animated) {
         renderMediaCard(canvas, now_ms);
-        return { 130, 234 };
+        return { 118, 240 };
       }
       return { 0, 0 };
     }
@@ -1162,8 +1284,10 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       ble_get_phone_battery(p_pct, p_chg);
       uint32_t wver = ble_get_weather_version();
       uint32_t mver = ble_get_music_version();
+      uint8_t hcnt = ble_get_history_count();
       bool full_changed = (pct != _last_clock_pct || mv != _last_clock_mv ||
                            pstate != _last_clock_pstate || _clock_metric_page != _last_clock_metric_page ||
+                           _clock_style != _last_clock_style || hcnt != _last_clock_hcnt ||
                            p_pct != _last_phone_bat_pct || p_chg != _last_phone_bat_chg ||
                            wver != _last_clock_weather_ver || mver != _last_clock_music_ver ||
                            _last_touch.pressed != _last_clock_pressed ||
@@ -1174,6 +1298,8 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
         _last_clock_mv = mv;
         _last_clock_pstate = pstate;
         _last_clock_metric_page = _clock_metric_page;
+        _last_clock_style = _clock_style;
+        _last_clock_hcnt = hcnt;
         _last_phone_bat_pct = p_pct;
         _last_phone_bat_chg = p_chg;
         _last_clock_weather_ver = wver;
@@ -1193,8 +1319,13 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       }
       if (sec_changed) {
         _last_clock_sec = (int)cs;
-        renderClock(canvas, false);
-        return { 116, 214 };
+        if (_clock_style == 0) {
+          renderClock(canvas, false);
+          return { 94, 194 };
+        }
+        renderClock(canvas, true);
+        renderBottomNav(canvas);
+        return { 0, LCD_HEIGHT };
       }
       return { 0, 0 };
     }
@@ -1243,38 +1374,47 @@ void AppUI::renderTopClock(GfxCanvas &canvas, int16_t y) {
 
 void AppUI::renderTopStatus(GfxCanvas &canvas) {
   bool show_bg_tmr = (_timer_running && _screen != ScreenId::TIMER);
-  uint16_t pill_bd = show_bg_tmr ? timerAccentColor(_timer_mode) : rgb565(55, 68, 88);
-  canvas.fillRoundRect(113, 50, 240, 42, 21, 0);
-  canvas.drawRoundRect(113, 50, 240, 42, 21, pill_bd);
+  uint8_t hcnt = ble_get_history_count();
+  uint8_t unread = ble_get_unread_count();
+  uint16_t pill_bd = show_bg_tmr   ? timerAccentColor(_timer_mode)
+                   : (unread > 0)  ? rgb565(245, 180, 50)
+                   : (hcnt > 0)    ? rgb565(75, 130, 180)
+                                   : rgb565(50, 62, 82);
+  canvas.fillRoundRect(118, 38, 230, 38, 19, 0);
+  canvas.drawRoundRect(118, 38, 230, 38, 19, pill_bd);
 
   uint8_t pct = bsp_batt_get_percent();
   PowerState pstate = bsp_batt_get_power_state();
   bool chg = (pstate == PowerState::CHARGING);
   bool usb = (pstate == PowerState::USB_ONLY);
 
-  canvas.drawBatteryIcon(128, 61, 36, 20, pct, chg, usb);
+  canvas.drawBatteryIcon(130, 48, 32, 18, pct, chg, usb);
 
   char bat_txt[16];
   uint16_t bat_col = formatBatteryBadge(bat_txt, sizeof(bat_txt), pct, pstate);
-  canvas.drawText(170, 64, bat_txt, bat_col, 2);
+  canvas.drawText(166, 50, bat_txt, bat_col, 2);
 
   uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(60, 160, 255)
                   : ble_is_connected()     ? rgb565(255, 185, 40)
                                            : rgb565(70, 80, 96);
-  canvas.fillCircle(254, 71, 5, bt_dot);
+  canvas.fillCircle(238, 57, 4, bt_dot);
+  if (unread > 0) {
+    canvas.fillCircle(253, 57, 4, rgb565(255, 185, 55));
+  } else if (hcnt > 0) {
+    canvas.fillCircle(253, 57, 3, rgb565(68, 128, 175));
+  }
 
   if (show_bg_tmr) {
     uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
     char tstr[10];
     snprintf(tstr, sizeof(tstr), "%02u:%02u", (unsigned)(ts / 60), (unsigned)(ts % 60));
-    canvas.fillCircle(269, 71, 3, pill_bd);
-    canvas.drawText(280, 64, tstr, pill_bd, 2);
+    canvas.drawText(270, 50, tstr, pill_bd, 2);
   } else {
     uint8_t hh = 0, mm = 0, ss = 0;
     bsp_time_get(hh, mm, ss);
     char clk[10];
     snprintf(clk, sizeof(clk), "%02u:%02u", hh, mm);
-    canvas.drawText(280, 64, clk, rgb565(245, 250, 255), 2);
+    canvas.drawText(270, 50, clk, rgb565(240, 246, 255), 2);
   }
 }
 
@@ -1288,162 +1428,356 @@ void AppUI::renderAod(GfxCanvas &canvas) {
 
   char dline[24];
   if (formatDateRu(dline, sizeof(dline))) {
-    canvas.drawTextCentered(233 + ox, 134 + oy, dline, rgb565(80, 96, 118), 2);
+    canvas.drawTextCentered(233 + ox, 118 + oy, dline, rgb565(80, 96, 118), 2);
   }
 
-  canvas.drawBigTime(233 + ox, 206 + oy, hh, mm, rgb565(120, 145, 175), true);
+  canvas.drawBigTime(233 + ox, 198 + oy, hh, mm, rgb565(120, 145, 175), true);
 
+  char info[40];
   char bat_txt[16];
   formatBatteryBadge(bat_txt, sizeof(bat_txt), bsp_batt_get_percent(), bsp_batt_get_power_state());
-  canvas.drawTextCentered(223 + ox, 282 + oy, bat_txt, rgb565(90, 108, 130), 2);
+  BleWeather w = {};
+  uint8_t hcnt = ble_get_history_count();
+  uint8_t unread = ble_get_unread_count();
+  if (ble_get_weather(w) && unread > 0) {
+    snprintf(info, sizeof(info), "%s  %+d°  #%u", bat_txt, (int)w.temp_c, (unsigned)unread);
+  } else if (ble_get_weather(w)) {
+    snprintf(info, sizeof(info), "%s  %+d°", bat_txt, (int)w.temp_c);
+  } else if (unread > 0) {
+    snprintf(info, sizeof(info), "%s  #%u", bat_txt, (unsigned)unread);
+  } else if (hcnt > 0) {
+    snprintf(info, sizeof(info), "%s", bat_txt);
+  } else {
+    snprintf(info, sizeof(info), "%s", bat_txt);
+  }
+  canvas.drawTextCentered(226 + ox, 282 + oy, info, rgb565(92, 112, 136), 2);
 
   uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(45, 120, 195)
                   : ble_is_connected()     ? rgb565(165, 120, 30)
                                            : rgb565(50, 58, 70);
-  canvas.fillCircle(272 + ox, 289 + oy, 4, bt_dot);
-  canvas.drawTextCentered(233 + ox, 336 + oy, "ТАП - ПРОБУДИТЬ", rgb565(55, 65, 80), 1);
+  int16_t tw = canvas.measureTextWidth(info, 2);
+  canvas.fillCircle(226 + ox + tw / 2 + 12, 289 + oy, 4, bt_dot);
+  canvas.drawTextCentered(233 + ox, 336 + oy, "ТАП - ПРОБУДИТЬ", rgb565(52, 62, 78), 1);
+}
+
+static void drawWrapArc(GfxCanvas &canvas, int16_t cx, int16_t cy, int16_t r_out, int16_t r_in,
+                        float start_deg, float sweep_deg, uint16_t color) {
+  if (sweep_deg <= 0.5f) return;
+  if (sweep_deg >= 359.5f) {
+    canvas.drawRing(cx, cy, r_out, r_in, color);
+    return;
+  }
+  float s = fmodf(start_deg, 360.0f);
+  if (s < 0.0f) s += 360.0f;
+  float e = s + sweep_deg;
+  if (e <= 360.0f) {
+    canvas.drawArc(cx, cy, r_out, r_in, s, e, color);
+  } else {
+    canvas.drawArc(cx, cy, r_out, r_in, s, 360.0f, color);
+    canvas.drawArc(cx, cy, r_out, r_in, 0.0f, e - 360.0f, color);
+  }
 }
 
 void AppUI::renderClock(GfxCanvas &canvas, bool full_frame) {
   uint16_t accent = moodColor(_mood);
   uint8_t hh = 0, mm = 0, ss = 0;
   bsp_time_get(hh, mm, ss);
-
-  if (!full_frame) {
-    canvas.fillRect(92, 116, 286, 98, 0);
-    canvas.drawBigTime(218, 164, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
-    char sec_str[8];
-    snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
-    canvas.drawText(348, 184, sec_str, accent, 2);
-    return;
-  }
-
-  canvas.clear(0);
-  canvas.drawRing(233, 233, 231, 226, blend565(0, accent, 150));
-
-  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(60, 160, 255)
-                  : ble_is_connected()     ? rgb565(255, 185, 40)
-                                           : rgb565(70, 80, 96);
-  canvas.fillCircle(233, 52, 5, bt_dot);
-
-  char dline[24];
-  if (formatDateRu(dline, sizeof(dline))) {
-    canvas.drawTextCentered(233, 72, dline, rgb565(155, 175, 200), 2);
-  } else {
-    canvas.drawTextCentered(233, 72, "ЧАСЫ", rgb565(155, 175, 200), 2);
-  }
-
-  canvas.drawBigTime(218, 164, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
-  char sec_str[8];
-  snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
-  canvas.drawText(348, 184, sec_str, accent, 2);
-
-  BleWeather w = {};
-  if (ble_get_weather(w)) {
-    char wline[64];
-    const char *cond = weatherCondLabel(w.icon);
-    if (w.city[0] && cond[0]) {
-      snprintf(wline, sizeof(wline), "%s %+d°C %s", w.city, (int)w.temp_c, cond);
-    } else {
-      snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
-    }
-    canvas.drawTextCentered(233, 230, wline, rgb565(120, 225, 255), 2);
-  } else if (!ble_is_chronos_ready()) {
-    canvas.drawTextCentered(233, 234, "ПОДКЛЮЧИ CHRONOS", rgb565(115, 130, 148), 1);
-  }
-
   uint16_t mv = bsp_batt_get_mv();
   uint8_t pct = bsp_batt_get_percent();
   PowerState pstate = bsp_batt_get_power_state();
   bool chg = (pstate == PowerState::CHARGING);
   bool usb = (pstate == PowerState::USB_ONLY);
-
-  char bat_txt[16];
-  uint16_t state_col = formatBatteryBadge(bat_txt, sizeof(bat_txt), pct, pstate);
-  uint32_t up_min = millis() / 60000UL;
-  uint32_t up_h = up_min / 60UL;
-  uint32_t up_m = up_min % 60UL;
+  uint8_t p_pct = 0;
+  bool p_chg = false;
+  bool has_pbat = ble_get_phone_battery(p_pct, p_chg);
+  BleWeather w = {};
+  bool has_w = ble_get_weather(w);
+  BleMusic m = {};
+  bool m_play = ble_get_music(m) && m.playing;
+  uint8_t hcnt = ble_get_history_count();
   int8_t temp_c = bsp_chip_temp_c();
   uint8_t pph = bsp_batt_get_drain_pph();
+  uint16_t est = bsp_batt_est_minutes();
+  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(60, 160, 255)
+                  : ble_is_connected()     ? rgb565(255, 185, 40)
+                                           : rgb565(70, 80, 96);
+  uint16_t bat_col = usb        ? rgb565(0, 215, 255)
+                   : chg        ? rgb565(75, 245, 135)
+                   : (pct >= 50)? rgb565(75, 245, 135)
+                   : (pct >= 20)? rgb565(255, 185, 40)
+                                : rgb565(255, 75, 95);
 
-  uint16_t card_bd = (_clock_metric_page == 0)
-                   ? blend565(0, state_col, 130)
-                   : blend565(0, rgb565(65, 165, 235), 140);
-  canvas.fillRoundRect(70, 254, 326, 78, 16, 0);
-  canvas.drawRoundRect(70, 254, 326, 78, 16, card_bd);
-
-  char line[56];
-  if (_clock_metric_page == 0) {
-    canvas.drawBatteryIcon(86, 262, 36, 18, pct, chg, usb);
-    if (usb) {
-      snprintf(line, sizeof(line), "СЕТЬ");
-    } else {
-      snprintf(line, sizeof(line), "%u%% %.2fВ", (unsigned)pct, mv / 1000.0f);
-    }
-    canvas.drawText(128, 264, line, state_col, 2);
-
-    uint16_t est = bsp_batt_est_minutes();
-    uint16_t est_col = rgb565(120, 235, 255);
-    if (usb) {
-      snprintf(line, sizeof(line), "USB");
-    } else if (chg) {
-      snprintf(line, sizeof(line), "ЗАРЯДКА");
-      est_col = rgb565(80, 250, 140);
-    } else if (est >= 60) {
-      snprintf(line, sizeof(line), "ОСТ %uЧ%02uМ", (unsigned)(est / 60u), (unsigned)(est % 60u));
-    } else if (est > 0) {
-      snprintf(line, sizeof(line), "ОСТ %u МИН", (unsigned)est);
-      if (est < 45) est_col = rgb565(255, 100, 110);
-    } else {
-      snprintf(line, sizeof(line), "РАЗРЯЖЕН");
-      est_col = rgb565(255, 100, 110);
-    }
-    canvas.drawText(258, 264, line, est_col, 2);
-
-    uint8_t p_pct = 0;
-    bool p_chg = false;
-    if (ble_get_phone_battery(p_pct, p_chg)) {
-      snprintf(line, sizeof(line), "ТЕЛ %u%%%s  |  %u%%/Ч", (unsigned)p_pct, p_chg ? "+" : "", (unsigned)pph);
-      canvas.drawTextCentered(233, 289, line, rgb565(175, 212, 238), 2);
-    } else if (chg) {
-      snprintf(line, sizeof(line), "ЗАРЯДКА  |  %u%%/Ч", (unsigned)pph);
-      canvas.drawTextCentered(233, 289, line, rgb565(155, 195, 175), 2);
-    } else {
-      snprintf(line, sizeof(line), "РАСХОД: %u%%/Ч", (unsigned)pph);
-      canvas.drawTextCentered(233, 289, line, rgb565(165, 190, 215), 2);
+  if (_clock_style == 0) {
+    if (!full_frame) {
+      canvas.fillRect(88, 94, 290, 100, 0);
+      canvas.drawBigTime(214, 144, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
+      char sec_str[8];
+      snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
+      canvas.drawText(344, 162, sec_str, accent, 2);
+      return;
     }
 
-    snprintf(line, sizeof(line), "АПТ %02luЧ%02luМ  |  %d°C  |  ТАП: МЕТРИКИ",
-             (unsigned long)up_h, (unsigned long)up_m, (int)temp_c);
-    canvas.drawTextCentered(233, 315, line, rgb565(115, 138, 162), 1);
-  } else {
-    snprintf(line, sizeof(line), "CPU %uМГЦ   %d°C", (unsigned)getCpuFrequencyMhz(), (int)temp_c);
-    uint16_t cpu_col = (temp_c >= 65) ? rgb565(255, 170, 60) : rgb565(115, 225, 255);
-    canvas.drawTextCentered(233, 263, line, cpu_col, 2);
+    canvas.clear(0);
+    // Side bezel edge arcs: left = watch battery, right = phone battery (or minute progress)
+    uint16_t trk = rgb565(24, 32, 44);
+    canvas.drawArc(233, 233, 228, 220, 218.0f, 322.0f, trk);
+    float l_sweep = ((float)pct / 100.0f) * 104.0f;
+    if (l_sweep > 1.0f) {
+      canvas.drawArc(233, 233, 228, 220, 218.0f, 218.0f + l_sweep, bat_col);
+    }
+    canvas.drawArc(233, 233, 228, 220, 38.0f, 142.0f, trk);
+    float r_norm = has_pbat ? ((float)p_pct / 100.0f) : ((float)mm / 60.0f);
+    float r_sweep = r_norm * 104.0f;
+    uint16_t r_col = has_pbat ? rgb565(75, 185, 255) : accent;
+    if (r_sweep > 1.0f) {
+      canvas.drawArc(233, 233, 228, 220, 142.0f - r_sweep, 142.0f, r_col);
+    }
 
-    snprintf(line, sizeof(line), "RAM %uКБ  PS %.1fМБ",
-             (unsigned)(ESP.getFreeHeap() / 1024u), (float)ESP.getFreePsram() / 1048576.0f);
-    canvas.drawTextCentered(233, 289, line, rgb565(120, 240, 175), 2);
+    canvas.fillCircle(233, 36, 4, bt_dot);
+    char dline[24];
+    if (formatDateRu(dline, sizeof(dline))) {
+      canvas.drawTextCentered(233, 52, dline, rgb565(165, 185, 210), 2);
+    }
 
-    snprintf(line, sizeof(line), "АПТ %02luЧ%02luМ  |  %u%%/Ч  |  ТАП: БАТАРЕЯ",
-             (unsigned long)up_h, (unsigned long)up_m, (unsigned)pph);
-    canvas.drawTextCentered(233, 315, line, rgb565(115, 138, 162), 1);
-  }
+    // Hero HH:MM + SS
+    canvas.drawBigTime(214, 144, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
+    char sec_str[8];
+    snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
+    canvas.drawText(344, 162, sec_str, accent, 2);
 
-  if (_timer_running) {
-    uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
-    const char *tname = (_timer_mode == 0) ? "ФОКУС" : (_timer_mode == 1) ? "ОТДЫХ" : "СЕК";
-    snprintf(line, sizeof(line), "%s %02u:%02u", tname, (unsigned)(ts / 60), (unsigned)(ts % 60));
-    canvas.drawTextCentered(233, 344, line, timerAccentColor(_timer_mode), 2);
-  } else {
-    BleMusic m = {};
-    if (ble_get_music(m) && m.playing) {
-      const char *title = m.title[0] ? m.title : "МУЗЫКА";
-      if (canvas.measureTextWidth(title, 2) <= 270) {
-        canvas.drawTextCentered(233, 344, title, accent, 2);
+    // 3 Circular Complication Widgets (cy = 252, r = 46)
+    constexpr int16_t WY = 252;
+    constexpr int16_t WR = 46;
+    char wtxt[24];
+
+    // Left: Weather
+    canvas.fillCircle(126, WY, WR, rgb565(10, 16, 26));
+    canvas.drawRing(126, WY, WR, WR - 3, has_w ? rgb565(70, 185, 235) : rgb565(45, 58, 76));
+    if (has_w) {
+      canvas.drawWeatherIcon(126, WY - 14, w.icon, 24);
+      snprintf(wtxt, sizeof(wtxt), "%+d°", (int)w.temp_c);
+      canvas.drawTextCentered(126, WY + 12, wtxt, rgb565(225, 242, 255), 2);
+    } else {
+      canvas.drawWeatherIcon(126, WY - 14, 4, 22);
+      canvas.drawTextCentered(126, WY + 12, "--°", rgb565(120, 138, 160), 2);
+    }
+
+    // Center: Battery / System Metrics
+    canvas.fillCircle(233, WY, WR, rgb565(10, 16, 26));
+    canvas.drawRing(233, WY, WR, WR - 4, rgb565(26, 36, 50));
+    if (_clock_metric_page == 0) {
+      drawWrapArc(canvas, 233, WY, WR, WR - 4, 210.0f, ((float)pct / 100.0f) * 300.0f, bat_col);
+      if (usb) {
+        canvas.drawTextCentered(233, WY - 20, "USB", bat_col, 2);
       } else {
-        canvas.drawTextClipped(98, 344, 98, 368, title, accent, 2);
+        snprintf(wtxt, sizeof(wtxt), "%u%%", (unsigned)pct);
+        canvas.drawTextCentered(233, WY - 22, wtxt, bat_col, 2);
       }
+      if (chg) {
+        snprintf(wtxt, sizeof(wtxt), "ЗАР");
+      } else if (est >= 60) {
+        snprintf(wtxt, sizeof(wtxt), "ОСТ %uЧ", (unsigned)(est / 60u));
+      } else if (est > 0) {
+        snprintf(wtxt, sizeof(wtxt), "%uМ", (unsigned)est);
+      } else {
+        snprintf(wtxt, sizeof(wtxt), "--");
+      }
+      canvas.drawTextCentered(233, WY + 2, wtxt, rgb565(180, 215, 240), 1);
+      snprintf(wtxt, sizeof(wtxt), "%u%%/Ч", (unsigned)pph);
+      canvas.drawTextCentered(233, WY + 18, wtxt, rgb565(120, 148, 175), 1);
+    } else {
+      canvas.drawRing(233, WY, WR, WR - 4, rgb565(65, 165, 235));
+      snprintf(wtxt, sizeof(wtxt), "CPU %u", (unsigned)getCpuFrequencyMhz());
+      canvas.drawTextCentered(233, WY - 22, wtxt, rgb565(120, 215, 255), 1);
+      snprintf(wtxt, sizeof(wtxt), "%d°C", (int)temp_c);
+      uint16_t tcol = (temp_c >= 65) ? rgb565(255, 165, 60) : rgb565(235, 245, 255);
+      canvas.drawTextCentered(233, WY - 4, wtxt, tcol, 2);
+      snprintf(wtxt, sizeof(wtxt), "R%uК", (unsigned)(ESP.getFreeHeap() / 1024u));
+      canvas.drawTextCentered(233, WY + 20, wtxt, rgb565(120, 235, 170), 1);
+    }
+
+    // Right: Notifications / Playing Music
+    canvas.fillCircle(340, WY, WR, rgb565(10, 16, 26));
+    uint8_t unread_c = ble_get_unread_count();
+    if (hcnt > 0) {
+      uint16_t acol = (unread_c > 0) ? rgb565(255, 185, 55) : rgb565(82, 148, 202);
+      canvas.drawRing(340, WY, WR, WR - 3, acol);
+      canvas.drawBellIcon(340, WY - 14, acol);
+      snprintf(wtxt, sizeof(wtxt), "%u", (unsigned)((unread_c > 0) ? unread_c : hcnt));
+      canvas.drawTextCentered(340, WY + 12, wtxt, (unread_c > 0) ? rgb565(255, 238, 190) : rgb565(185, 218, 245), 2);
+    } else if (m_play) {
+      canvas.drawRing(340, WY, WR, WR - 3, accent);
+      canvas.drawNoteIcon(340, WY - 14, accent);
+      canvas.drawTextCentered(340, WY + 14, "ИГРА", rgb565(225, 240, 255), 1);
+    } else {
+      canvas.drawRing(340, WY, WR, WR - 3, rgb565(45, 58, 76));
+      canvas.drawBellIcon(340, WY - 14, rgb565(95, 112, 134));
+      canvas.drawTextCentered(340, WY + 12, "0", rgb565(115, 132, 155), 2);
+    }
+
+    // Bottom Context Pill (92, 316, 282, 54, r=22)
+    uint16_t pill_bd = _timer_running ? timerAccentColor(_timer_mode)
+                     : m_play         ? blend565(rgb565(40, 52, 70), accent, 180)
+                                      : rgb565(46, 60, 80);
+    canvas.fillRoundRect(92, 316, 282, 54, 22, rgb565(10, 15, 24));
+    canvas.drawRoundRect(92, 316, 282, 54, 22, pill_bd);
+    if (_timer_running) {
+      uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
+      const char *tname = (_timer_mode == 0) ? "ФОКУС" : (_timer_mode == 1) ? "ОТДЫХ" : "СЕК";
+      snprintf(wtxt, sizeof(wtxt), "%s  %02u:%02u", tname, (unsigned)(ts / 60), (unsigned)(ts % 60));
+      canvas.drawTextCentered(233, 336, wtxt, timerAccentColor(_timer_mode), 2);
+    } else if (m_play) {
+      canvas.drawNoteIcon(122, 343, accent);
+      const char *title = m.title[0] ? m.title : "МУЗЫКА";
+      canvas.drawTextClipped(144, 336, 144, 358, title, rgb565(235, 244, 255), 2);
+    } else {
+      uint32_t up_min = millis() / 60000UL;
+      char bline[48];
+      if (has_pbat) {
+        snprintf(bline, sizeof(bline), "%.2fВ  ТЕЛ %u%%%s  %d°C",
+                 mv / 1000.0f, (unsigned)p_pct, p_chg ? "+" : "", (int)temp_c);
+      } else {
+        snprintf(bline, sizeof(bline), "%.2fВ  АПТ %02lu:%02lu  %d°C",
+                 mv / 1000.0f, (unsigned long)(up_min / 60UL), (unsigned long)(up_min % 60UL), (int)temp_c);
+      }
+      canvas.drawTextCentered(233, 336, bline, rgb565(175, 202, 228), 2);
+    }
+
+    canvas.drawTextCentered(233, 386, "ТАП ПО ЧАСАМ: СТИЛЬ", rgb565(92, 108, 128), 1);
+  } else if (_clock_style == 1) {
+    // Style 1: Analog classic dial
+    canvas.clear(0);
+    constexpr float DEG = 0.0174532925f;
+    for (int i = 0; i < 60; ++i) {
+      float rad = (float)i * 6.0f * DEG;
+      float s = sinf(rad), c = cosf(rad);
+      bool is_hr = (i % 5) == 0;
+      bool is_card = (i % 15) == 0;
+      int16_t r_in = is_card ? 208 : (is_hr ? 213 : 221);
+      int16_t r_out = 228;
+      uint16_t tc = is_card ? accent : (is_hr ? rgb565(200, 215, 232) : rgb565(58, 70, 88));
+      canvas.drawThickLine(233 + (int16_t)roundf(s * r_in), 233 - (int16_t)roundf(c * r_in),
+                           233 + (int16_t)roundf(s * r_out), 233 - (int16_t)roundf(c * r_out),
+                           is_card ? 4 : (is_hr ? 3 : 1), tc);
+    }
+
+    // Top date + weather badge
+    char dline[24];
+    if (formatDateRu(dline, sizeof(dline))) {
+      canvas.drawTextCentered(has_w ? 202 : 233, 72, dline, rgb565(165, 185, 210), 2);
+    }
+    if (has_w) {
+      canvas.drawWeatherIcon(268, 78, w.icon, 18);
+      char wt[12];
+      snprintf(wt, sizeof(wt), "%+d°", (int)w.temp_c);
+      canvas.drawText(286, 72, wt, rgb565(120, 225, 255), 2);
+    }
+
+    // Left sub-dial: Watch battery
+    canvas.fillCircle(136, 233, 36, rgb565(10, 16, 26));
+    canvas.drawRing(136, 233, 36, 33, rgb565(26, 36, 50));
+    drawWrapArc(canvas, 136, 233, 36, 33, 0.0f, ((float)pct / 100.0f) * 360.0f, bat_col);
+    char st[16];
+    snprintf(st, sizeof(st), "%u%%", (unsigned)pct);
+    canvas.drawTextCentered(136, 226, st, bat_col, 2);
+
+    // Right sub-dial: Notifications / Phone battery / Temp
+    canvas.fillCircle(330, 233, 36, rgb565(10, 16, 26));
+    uint8_t unread_a = ble_get_unread_count();
+    if (hcnt > 0) {
+      uint16_t acol = (unread_a > 0) ? rgb565(255, 185, 55) : rgb565(82, 148, 202);
+      canvas.drawRing(330, 233, 36, 33, acol);
+      canvas.drawBellIcon(330, 220, acol);
+      snprintf(st, sizeof(st), "%u", (unsigned)((unread_a > 0) ? unread_a : hcnt));
+      canvas.drawTextCentered(330, 240, st, (unread_a > 0) ? rgb565(255, 238, 190) : rgb565(185, 218, 245), 2);
+    } else if (has_pbat) {
+      canvas.drawRing(330, 233, 36, 33, rgb565(70, 175, 255));
+      canvas.drawTextCentered(330, 214, "ТЕЛ", rgb565(125, 175, 215), 1);
+      snprintf(st, sizeof(st), "%u%%", (unsigned)p_pct);
+      canvas.drawTextCentered(330, 230, st, rgb565(160, 225, 255), 2);
+    } else {
+      canvas.drawRing(330, 233, 36, 33, rgb565(52, 68, 88));
+      snprintf(st, sizeof(st), "%d°", (int)temp_c);
+      canvas.drawTextCentered(330, 226, st, rgb565(175, 200, 225), 2);
+    }
+
+    // Bottom digital pill
+    canvas.fillRoundRect(173, 326, 120, 34, 17, rgb565(10, 15, 24));
+    canvas.drawRoundRect(173, 326, 120, 34, 17, rgb565(56, 70, 92));
+    snprintf(st, sizeof(st), "%02u:%02u", hh, mm);
+    canvas.drawTextCentered(226, 336, st, rgb565(235, 245, 255), 2);
+    canvas.fillCircle(276, 343, 4, bt_dot);
+
+    // Hands: Hour, Minute, Second
+    float h_rad = ((float)(hh % 12) + (float)mm / 60.0f) * 30.0f * DEG;
+    float m_rad = ((float)mm + (float)ss / 60.0f) * 6.0f * DEG;
+    float s_rad = (float)ss * 6.0f * DEG;
+
+    canvas.drawThickLine(233, 233,
+                         233 + (int16_t)roundf(sinf(h_rad) * 104.0f),
+                         233 - (int16_t)roundf(cosf(h_rad) * 104.0f),
+                         9, rgb565(205, 218, 235));
+    canvas.drawThickLine(233, 233,
+                         233 + (int16_t)roundf(sinf(m_rad) * 154.0f),
+                         233 - (int16_t)roundf(cosf(m_rad) * 154.0f),
+                         6, rgb565(248, 252, 255));
+    canvas.drawThickLine(233 - (int16_t)roundf(sinf(s_rad) * 28.0f),
+                         233 + (int16_t)roundf(cosf(s_rad) * 28.0f),
+                         233 + (int16_t)roundf(sinf(s_rad) * 176.0f),
+                         233 - (int16_t)roundf(cosf(s_rad) * 176.0f),
+                         3, rgb565(255, 85, 70));
+    canvas.fillCircle(233, 233, 9, rgb565(255, 85, 70));
+    canvas.fillCircle(233, 233, 4, rgb565(12, 16, 24));
+  } else {
+    // Style 2: Giant stacked HH / MM with outer seconds ring
+    canvas.clear(0);
+    canvas.drawRing(233, 233, 228, 221, rgb565(22, 30, 42));
+    drawWrapArc(canvas, 233, 233, 228, 221, 0.0f, ((float)ss / 60.0f) * 360.0f, accent);
+
+    // Top row: Date + weather
+    char dline[24];
+    if (formatDateRu(dline, sizeof(dline))) {
+      canvas.drawTextCentered(has_w ? 202 : 233, 48, dline, rgb565(165, 185, 210), 2);
+    }
+    if (has_w) {
+      canvas.drawWeatherIcon(270, 54, w.icon, 18);
+      char wt[12];
+      snprintf(wt, sizeof(wt), "%+d°", (int)w.temp_c);
+      canvas.drawText(288, 48, wt, rgb565(120, 225, 255), 2);
+    }
+
+    canvas.drawBigNumber2(233, 148, hh, 70, 118, 14, 14, rgb565(245, 250, 255));
+    canvas.drawBigNumber2(233, 286, mm, 70, 118, 14, 14, accent);
+
+    // Left flank: Watch battery + BT dot
+    char fl[16];
+    snprintf(fl, sizeof(fl), "%u%%", (unsigned)pct);
+    canvas.drawTextCentered(80, 206, fl, bat_col, 2);
+    canvas.fillCircle(80, 236, 5, bt_dot);
+
+    // Right flank: Seconds + bell count
+    snprintf(fl, sizeof(fl), ":%02u", (unsigned)ss);
+    canvas.drawTextCentered(386, 206, fl, accent, 2);
+    if (hcnt > 0) {
+      uint16_t acol = rgb565(255, 185, 55);
+      canvas.drawBellIcon(378, 240, acol);
+      snprintf(fl, sizeof(fl), "%u", (unsigned)hcnt);
+      canvas.drawText(394, 234, fl, acol, 2);
+    }
+
+    // Bottom info
+    if (_timer_running) {
+      uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
+      snprintf(fl, sizeof(fl), "%02u:%02u", (unsigned)(ts / 60), (unsigned)(ts % 60));
+      canvas.drawTextCentered(233, 368, fl, timerAccentColor(_timer_mode), 2);
+    } else if (m_play) {
+      const char *title = m.title[0] ? m.title : "МУЗЫКА";
+      canvas.drawTextClipped(110, 368, 110, 356, title, rgb565(225, 240, 255), 2);
+    } else if (est >= 60 && !usb && !chg) {
+      snprintf(fl, sizeof(fl), "ОСТ %uЧ%02uМ", (unsigned)(est / 60u), (unsigned)(est % 60u));
+      canvas.drawTextCentered(233, 368, fl, rgb565(135, 185, 225), 2);
+    } else if (chg) {
+      canvas.drawTextCentered(233, 368, "ЗАРЯДКА", rgb565(80, 245, 135), 2);
     }
   }
 }
@@ -1553,41 +1887,54 @@ void AppUI::renderNotificationPopup(GfxCanvas &canvas) {
   BleNotification n = {};
   if (!ble_get_notification(idx, n)) return;
 
-  canvas.fillRoundRect(64, 108, 338, 246, 24, rgb565(14, 18, 26));
-  canvas.drawRoundRect(64, 108, 338, 246, 24, rgb565(0, 215, 255));
-  canvas.drawRoundRect(65, 109, 336, 244, 23, rgb565(0, 150, 195));
+  canvas.clear(0);
+  canvas.drawRing(233, 233, 231, 226, rgb565(0, 200, 245));
 
-  canvas.fillRoundRect(92, 122, 282, 32, 12, rgb565(0, 130, 180));
+  // Header pill
+  canvas.fillRoundRect(92, 62, 282, 38, 16, rgb565(0, 125, 175));
+  canvas.drawBellIcon(112, 81, rgb565(255, 255, 255));
   const char *app_name = n.app[0] ? n.app : "УВЕДОМЛЕНИЕ";
-  canvas.drawTextWrapped(102, 131, (hcnt > 1) ? 214 : 262, 1, app_name, rgb565(255, 255, 255), 2);
-
+  canvas.drawTextClipped(132, 74, 132, (hcnt > 1) ? 314 : 364, app_name, rgb565(255, 255, 255), 2);
   if (hcnt > 1) {
     char pg[12];
     snprintf(pg, sizeof(pg), "%u/%u", (unsigned)(idx + 1), (unsigned)hcnt);
-    canvas.drawText(328, 131, pg, rgb565(215, 245, 255), 2);
+    canvas.drawText(322, 74, pg, rgb565(215, 245, 255), 2);
   }
 
+  // Message card
+  canvas.fillRoundRect(58, 112, 350, 204, 22, rgb565(12, 18, 28));
+  canvas.drawRoundRect(58, 112, 350, 204, 22, rgb565(0, 195, 235));
   if (n.title[0]) {
-    canvas.drawTextWrapped(84, 166, 298, 1, n.title, rgb565(255, 220, 110), 2);
+    canvas.drawTextWrapped(78, 126, 310, 1, n.title, rgb565(255, 220, 110), 2);
   }
-
   const char *body = n.message[0] ? n.message : "...";
-  canvas.drawTextWrapped(84, n.title[0] ? 196 : 172, 298, 4, body, rgb565(235, 245, 255), 2);
+  canvas.drawTextWrapped(78, n.title[0] ? 156 : 132, 310, 5, body, rgb565(235, 245, 255), 2);
 
+  // Action buttons row
   if (hcnt > 1) {
     uint16_t prev_col = (idx > 0) ? rgb565(210, 235, 255) : rgb565(65, 78, 95);
     uint16_t next_col = (idx + 1 < hcnt) ? rgb565(210, 235, 255) : rgb565(65, 78, 95);
-    canvas.fillRoundRect(78, 310, 56, 34, 10, rgb565(24, 32, 46));
-    canvas.drawRoundRect(78, 310, 56, 34, 10, prev_col);
-    canvas.drawTextCentered(106, 320, "<", prev_col, 2);
+    canvas.fillRoundRect(78, 328, 58, 44, 14, rgb565(20, 28, 42));
+    canvas.drawRoundRect(78, 328, 58, 44, 14, prev_col);
+    canvas.drawTextCentered(107, 343, "<", prev_col, 2);
 
-    canvas.fillRoundRect(332, 310, 56, 34, 10, rgb565(24, 32, 46));
-    canvas.drawRoundRect(332, 310, 56, 34, 10, next_col);
-    canvas.drawTextCentered(360, 320, ">", next_col, 2);
+    canvas.fillRoundRect(150, 328, 166, 44, 14, rgb565(46, 22, 28));
+    canvas.drawRoundRect(150, 328, 166, 44, 14, rgb565(215, 82, 98));
+    canvas.drawTextCentered(233, 343, "ОЧИСТИТЬ", rgb565(255, 190, 200), 2);
 
-    canvas.drawTextCentered(233, 323, "ЗАКРЫТЬ", rgb565(140, 160, 180), 1);
+    canvas.fillRoundRect(330, 328, 58, 44, 14, rgb565(20, 28, 42));
+    canvas.drawRoundRect(330, 328, 58, 44, 14, next_col);
+    canvas.drawTextCentered(359, 343, ">", next_col, 2);
+
+    canvas.drawTextCentered(233, 386, "ТАП ПО КАРТОЧКЕ - ЗАКРЫТЬ", rgb565(120, 138, 160), 1);
   } else {
-    canvas.drawTextCentered(233, 326, "ТАП - ЗАКРЫТЬ", rgb565(130, 148, 170), 1);
+    canvas.fillRoundRect(96, 328, 130, 44, 14, rgb565(46, 22, 28));
+    canvas.drawRoundRect(96, 328, 130, 44, 14, rgb565(215, 82, 98));
+    canvas.drawTextCentered(161, 343, "ОЧИСТИТЬ", rgb565(255, 190, 200), 2);
+
+    canvas.fillRoundRect(240, 328, 130, 44, 14, rgb565(18, 34, 52));
+    canvas.drawRoundRect(240, 328, 130, 44, 14, rgb565(70, 185, 240));
+    canvas.drawTextCentered(305, 343, "ЗАКРЫТЬ", rgb565(210, 238, 255), 2);
   }
 }
 
@@ -1605,23 +1952,61 @@ void AppUI::renderEyes(GfxCanvas &canvas, bool full_frame, uint32_t now_ms) {
     canvas.clear(0);
     canvas.drawRing(233, 233, 231, 226, accent);
     canvas.drawRing(233, 233, 222, 220, dim_ring);
-    canvas.drawTextCentered(233, 104, moodLabel(_mood), accent, 2);
+    canvas.drawTextCentered(233, 86, moodLabel(_mood), accent, 2);
 
+    // Left glass pill: Weather
     BleWeather w = {};
-    if (ble_get_weather(w)) {
-      char wline[56];
-      const char *cond = weatherCondLabel(w.icon);
-      if (w.city[0] && cond[0]) {
-        snprintf(wline, sizeof(wline), "%s %+d°C %s", w.city, (int)w.temp_c, cond);
-      } else {
-        snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
+    bool has_w = ble_get_weather(w);
+    canvas.fillRoundRect(80, 330, 148, 56, 18, rgb565(10, 16, 26));
+    canvas.drawRoundRect(80, 330, 148, 56, 18, has_w ? rgb565(56, 130, 175) : rgb565(42, 54, 70));
+    if (has_w) {
+      canvas.drawWeatherIcon(108, 358, w.icon, 20);
+      char wt[16];
+      snprintf(wt, sizeof(wt), "%+d°C", (int)w.temp_c);
+      canvas.drawText(134, 342, wt, rgb565(220, 240, 255), 2);
+      const char *sub = weatherCondLabel(w.icon);
+      if (!sub || !sub[0]) sub = w.city;
+      if (sub && sub[0]) {
+        canvas.drawTextClipped(134, 366, 134, 218, sub, rgb565(125, 170, 200), 1);
       }
-      canvas.drawTextCentered(233, 342, wline, rgb565(130, 200, 225), 1);
     } else {
-      canvas.drawTextCentered(233, 344, "ТАП ПО ГЛАЗАМ | СВАЙП", rgb565(120, 130, 145), 1);
+      canvas.drawWeatherIcon(108, 358, 4, 18);
+      canvas.drawText(134, 346, "ПОГОДА", rgb565(120, 138, 160), 1);
+      canvas.drawText(134, 360, "--°C", rgb565(155, 172, 195), 2);
+    }
+
+    // Right glass pill: Playing music or remaining battery runtime (always visible)
+    BleMusic mp = {};
+    bool m_play = ble_get_music(mp) && mp.playing;
+    uint16_t r_bd = m_play ? blend565(rgb565(40, 54, 72), accent, 180)
+                           : rgb565(42, 54, 70);
+    canvas.fillRoundRect(238, 330, 148, 56, 18, rgb565(10, 16, 26));
+    canvas.drawRoundRect(238, 330, 148, 56, 18, r_bd);
+    if (m_play) {
+      canvas.drawNoteIcon(266, 358, accent);
+      const char *title = mp.title[0] ? mp.title : "МУЗЫКА";
+      canvas.drawTextClipped(290, 350, 290, 378, title, rgb565(230, 242, 255), 2);
+    } else {
+      uint16_t est = bsp_batt_est_minutes();
+      PowerState pst = bsp_batt_get_power_state();
+      char rt[16];
+      if (pst == PowerState::USB_ONLY) {
+        snprintf(rt, sizeof(rt), "USB");
+      } else if (pst == PowerState::CHARGING) {
+        snprintf(rt, sizeof(rt), "ЗАРЯД");
+      } else if (est >= 60) {
+        snprintf(rt, sizeof(rt), "ОСТ %uЧ", (unsigned)(est / 60u));
+      } else if (est > 0) {
+        snprintf(rt, sizeof(rt), "%u МИН", (unsigned)est);
+      } else {
+        snprintf(rt, sizeof(rt), "--");
+      }
+      canvas.drawTextCentered(312, 341, rt, rgb565(145, 215, 245), 2);
+      snprintf(rt, sizeof(rt), "%d°C", (int)bsp_chip_temp_c());
+      canvas.drawTextCentered(312, 366, rt, rgb565(115, 138, 162), 1);
     }
   } else {
-    canvas.fillRect(88, 128, 290, 184, 0);
+    canvas.fillRect(78, 118, 310, 200, 0);
   }
 
   // Living reactions: sleepy below 20% battery, rhythmic bounce during music, weather ambiance
@@ -1640,8 +2025,8 @@ void AppUI::renderEyes(GfxCanvas &canvas, bool full_frame, uint32_t now_ms) {
     uint16_t pcol = snow ? rgb565(200, 230, 255) : rgb565(65, 165, 255);
     uint32_t t_step = now_ms / (snow ? 45u : 22u);
     for (int i = 0; i < 6; ++i) {
-      int16_t px = (int16_t)(98 + ((i * 53) % 270));
-      int16_t py = (int16_t)(132 + ((t_step + (uint32_t)i * 31u) % 166u));
+      int16_t px = (int16_t)(88 + ((i * 57) % 290));
+      int16_t py = (int16_t)(122 + ((t_step + (uint32_t)i * 31u) % 184u));
       if (snow) {
         canvas.fillCircle(px, py, 2, pcol);
       } else {
@@ -1655,46 +2040,48 @@ void AppUI::renderEyes(GfxCanvas &canvas, bool full_frame, uint32_t now_ms) {
   float bounce_w = 1.0f + _bounce_amt * 0.14f + music_beat * 0.5f;
   float bounce_h = 1.0f - _bounce_amt * 0.18f - music_beat * 0.5f;
 
-  int16_t base_w = (int16_t)(88 * bounce_w);
-  int16_t base_h = (int16_t)(114 * open_scale * bounce_h);
+  int16_t base_w = (int16_t)(104 * bounce_w);
+  int16_t base_h = (int16_t)(136 * open_scale * bounce_h);
   if (base_h < 8) base_h = 8;
 
-  int16_t left_cx = 160 + (int16_t)(_gaze_x * 0.45f);
-  int16_t right_cx = 306 + (int16_t)(_gaze_x * 0.45f);
-  int16_t eye_cy = 208 + (int16_t)(_gaze_y * 0.45f);
+  int16_t left_cx = 154 + (int16_t)(_gaze_x * 0.45f);
+  int16_t right_cx = 312 + (int16_t)(_gaze_x * 0.45f);
+  int16_t eye_cy = 200 + (int16_t)(_gaze_y * 0.45f);
 
   int16_t left_h = (_mood == 1) ? (int16_t)(base_h * 1.12f) : base_h;
   int16_t right_h = (_mood == 1) ? (int16_t)(base_h * 0.85f) : base_h;
 
   uint16_t glow_col = blend565(0, accent, 65);
-  canvas.fillRoundRect(left_cx - base_w / 2 - 5, eye_cy - left_h / 2 - 5, base_w + 10, left_h + 10, 32, glow_col);
-  canvas.fillRoundRect(right_cx - base_w / 2 - 5, eye_cy - right_h / 2 - 5, base_w + 10, right_h + 10, 32, glow_col);
+  canvas.fillRoundRect(left_cx - base_w / 2 - 6, eye_cy - left_h / 2 - 6, base_w + 12, left_h + 12, 36, glow_col);
+  canvas.fillRoundRect(right_cx - base_w / 2 - 6, eye_cy - right_h / 2 - 6, base_w + 12, right_h + 12, 36, glow_col);
 
-  canvas.fillRoundRect(left_cx - base_w / 2, eye_cy - left_h / 2, base_w, left_h, 28, accent);
-  canvas.fillRoundRect(right_cx - base_w / 2, eye_cy - right_h / 2, base_w, right_h, 28, accent);
+  canvas.fillRoundRect(left_cx - base_w / 2, eye_cy - left_h / 2, base_w, left_h, 32, accent);
+  canvas.fillRoundRect(right_cx - base_w / 2, eye_cy - right_h / 2, base_w, right_h, 32, accent);
 
-  if (base_h > 30) {
+  if (base_h > 34) {
     int16_t px_off = (int16_t)(_gaze_x * 0.65f);
     int16_t py_off = (int16_t)(_gaze_y * 0.65f);
     uint16_t pupil_col = rgb565(12, 16, 26);
     uint16_t shine_col = rgb565(255, 255, 255);
 
     if (_mood == 2) {
-      canvas.fillRect(left_cx + base_w / 2 - 4, eye_cy - 10, (right_cx - left_cx) - base_w + 8, 16, accent);
-      canvas.fillRoundRect(left_cx - 26, eye_cy - 16, 52, 22, 8, pupil_col);
-      canvas.fillRoundRect(right_cx - 26, eye_cy - 16, 52, 22, 8, pupil_col);
+      canvas.fillRect(left_cx + base_w / 2 - 4, eye_cy - 10, (right_cx - left_cx) - base_w + 8, 18, accent);
+      canvas.fillRoundRect(left_cx - 30, eye_cy - 18, 60, 26, 9, pupil_col);
+      canvas.fillRoundRect(right_cx - 30, eye_cy - 18, 60, 26, 9, pupil_col);
     } else {
-      canvas.fillCircle(left_cx + px_off, eye_cy + py_off, 18, pupil_col);
-      canvas.fillCircle(right_cx + px_off, eye_cy + py_off, 18, pupil_col);
-      canvas.fillCircle(left_cx + px_off - 7, eye_cy + py_off - 7, 6, shine_col);
-      canvas.fillCircle(right_cx + px_off - 7, eye_cy + py_off - 7, 6, shine_col);
+      canvas.fillCircle(left_cx + px_off, eye_cy + py_off, 21, pupil_col);
+      canvas.fillCircle(right_cx + px_off, eye_cy + py_off, 21, pupil_col);
+      canvas.fillCircle(left_cx + px_off - 8, eye_cy + py_off - 8, 7, shine_col);
+      canvas.fillCircle(right_cx + px_off - 8, eye_cy + py_off - 8, 7, shine_col);
+      canvas.fillCircle(left_cx + px_off + 6, eye_cy + py_off + 6, 3, shine_col);
+      canvas.fillCircle(right_cx + px_off + 6, eye_cy + py_off + 6, 3, shine_col);
     }
   }
 
   if (_mood == 3) {
-    canvas.drawArc(233, 272, 28, 22, 120.0f, 240.0f, accent);
+    canvas.drawArc(233, 278, 30, 24, 120.0f, 240.0f, accent);
   } else {
-    canvas.fillRoundRect(210, 294, 46, 6, 3, dim_ring);
+    canvas.fillRoundRect(208, 298, 50, 6, 3, dim_ring);
   }
 }
 
@@ -1879,36 +2266,51 @@ void AppUI::renderMediaCard(GfxCanvas &canvas, uint32_t now_ms) {
   bool has_m = ble_get_music(m);
   uint16_t accent = musicAccentColor(m);
 
-  canvas.fillRect(76, 130, 314, 104, 0);
-  uint16_t card_bg = has_m ? blend565(0, accent, 18) : 0;
+  canvas.fillRect(68, 118, 330, 120, 0);
+  uint16_t card_bg = has_m ? blend565(0, accent, 18) : rgb565(8, 12, 18);
   uint16_t card_bd = has_m ? blend565(rgb565(40, 50, 66), accent, m.playing ? 210 : 120) : rgb565(55, 68, 88);
-  canvas.fillRoundRect(76, 130, 314, 104, 18, card_bg);
-  canvas.drawRoundRect(76, 130, 314, 104, 18, card_bd);
+  canvas.fillRoundRect(68, 118, 330, 120, 20, card_bg);
+  canvas.drawRoundRect(68, 118, 330, 120, 20, card_bd);
+
+  // Stylized spinning vinyl disc on the left
+  constexpr int16_t VX = 108;
+  constexpr int16_t VY = 178;
+  canvas.fillCircle(VX, VY, 26, rgb565(18, 22, 30));
+  canvas.drawRing(VX, VY, 26, 21, has_m ? accent : rgb565(56, 68, 86));
+  canvas.drawRing(VX, VY, 17, 15, rgb565(42, 50, 64));
+  canvas.fillCircle(VX, VY, 8, has_m ? accent : rgb565(70, 82, 100));
+  canvas.fillCircle(VX, VY, 3, 0);
+  if (has_m) {
+    float ang = m.playing ? ((float)now_ms * 0.004f) : 0.6f;
+    canvas.fillCircle(VX + (int16_t)roundf(cosf(ang) * 19.0f),
+                      VY + (int16_t)roundf(sinf(ang) * 19.0f), 2, rgb565(255, 255, 255));
+  }
 
   if (has_m) {
     if (m.app[0]) {
-      canvas.drawTextClipped(92, 142, 92, 336, m.app, accent, 1);
+      canvas.drawTextClipped(146, 130, 146, 316, m.app, accent, 1);
     } else {
-      canvas.drawText(92, 142, m.playing ? "ИГРАЕТ" : "ПАУЗА", accent, 1);
+      canvas.drawText(146, 130, m.playing ? "ИГРАЕТ" : "ПАУЗА", accent, 1);
     }
 
-    for (int i = 0; i < 5; ++i) {
-      int16_t bx = 342 + i * 6;
+    // 9-bar live equalizer top-right
+    for (int i = 0; i < 9; ++i) {
+      int16_t bx = 326 + i * 6;
       int16_t bh = m.playing
-                 ? (int16_t)(4 + (int)((sinf((float)now_ms * 0.011f + (float)i * 1.35f) + 1.0f) * 5.0f))
+                 ? (int16_t)(3 + (int)((sinf((float)now_ms * 0.011f + (float)i * 0.95f) + 1.0f) * 6.5f))
                  : 3;
-      canvas.fillRoundRect(bx, 152 - bh, 4, bh, 1, accent);
+      canvas.fillRoundRect(bx, 146 - bh, 4, bh, 1, accent);
     }
 
     const char *title = m.title[0] ? m.title : "МУЗЫКА";
-    drawMarqueeText(canvas, 92, 162, 282, title, rgb565(245, 250, 255), 2, _media_anim_t);
+    drawMarqueeText(canvas, 146, 154, 238, title, rgb565(245, 250, 255), 2, _media_anim_t);
 
     if (m.artist[0]) {
-      drawMarqueeText(canvas, 92, 196, 282, m.artist, rgb565(190, 208, 228), 2, _media_anim_t);
+      drawMarqueeText(canvas, 146, 190, 238, m.artist, rgb565(188, 206, 228), 2, _media_anim_t);
     }
   } else {
-    canvas.drawTextCentered(233, 164, "НЕТ ТРЕКА", rgb565(190, 205, 225), 2);
-    canvas.drawTextCentered(233, 198, "ВКЛЮЧИ МУЗЫКУ НА ТЕЛ.", rgb565(115, 130, 150), 1);
+    canvas.drawText(148, 158, "НЕТ ТРЕКА", rgb565(190, 205, 225), 2);
+    canvas.drawText(148, 192, "ВКЛЮЧИ МУЗЫКУ", rgb565(115, 130, 150), 1);
   }
 }
 
@@ -1943,7 +2345,7 @@ void AppUI::renderMedia(GfxCanvas &canvas, uint32_t now_ms) {
   if (_media_vol_dragging) {
     char vline[24];
     snprintf(vline, sizeof(vline), "ГРОМКОСТЬ %u%%", (unsigned)_media_vol_pct);
-    canvas.drawTextCentered(233, 104, vline, accent, 2);
+    canvas.drawTextCentered(233, 90, vline, accent, 2);
   } else {
     BleWeather w = {};
     if (ble_get_weather(w)) {
@@ -1954,9 +2356,9 @@ void AppUI::renderMedia(GfxCanvas &canvas, uint32_t now_ms) {
       } else {
         snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
       }
-      canvas.drawTextCentered(233, 104, wline, rgb565(120, 225, 255), 2);
+      canvas.drawTextCentered(233, 90, wline, rgb565(120, 225, 255), 2);
     } else {
-      canvas.drawTextCentered(233, 104,
+      canvas.drawTextCentered(233, 90,
                               ble_is_chronos_ready() ? "ПОГОДА: ОЖИДАНИЕ" : "ПОДКЛЮЧИ CHRONOS",
                               rgb565(135, 150, 170), 2);
     }
@@ -1964,47 +2366,54 @@ void AppUI::renderMedia(GfxCanvas &canvas, uint32_t now_ms) {
 
   renderMediaCard(canvas, now_ms);
 
-  // Circular transport buttons with vector icons
-  constexpr int16_t CY = 282;
+  // Larger circular transport buttons with vector icons
+  constexpr int16_t CY = 294;
   uint16_t icon_col = rgb565(235, 244, 255);
   uint16_t c_bg = rgb565(22, 28, 40);
   uint16_t c_bd = rgb565(72, 88, 114);
 
-  // Prev button (cx = 128, r = 28)
+  // Prev button (cx = 118, r = 32)
   uint16_t prev_bg = (_media_flash_btn == 1) ? blend565(c_bg, accent, 140) : c_bg;
   uint16_t prev_bd = (_media_flash_btn == 1) ? accent : c_bd;
-  canvas.fillCircle(128, CY, 28, prev_bg);
-  canvas.drawCircle(128, CY, 28, prev_bd);
-  canvas.fillRect(116, CY - 9, 4, 18, icon_col);
-  canvas.fillTriangle(121, CY, 138, CY - 9, 138, CY + 9, icon_col);
+  canvas.fillCircle(118, CY, 32, prev_bg);
+  canvas.drawCircle(118, CY, 32, prev_bd);
+  canvas.fillRect(105, CY - 10, 4, 20, icon_col);
+  canvas.fillTriangle(110, CY, 129, CY - 10, 129, CY + 10, icon_col);
 
-  // Center Play/Pause button (cx = 233, r = 36)
+  // Center Play/Pause button (cx = 233, r = 42)
   uint16_t play_bg = (_media_flash_btn == 2) ? rgb565(255, 255, 255) : accent;
   uint16_t play_fg = rgb565(10, 14, 20);
-  canvas.fillCircle(233, CY, 36, play_bg);
+  canvas.fillCircle(233, CY, 42, play_bg);
   if (has_m && m.playing) {
-    canvas.fillRoundRect(221, CY - 13, 8, 26, 2, play_fg);
-    canvas.fillRoundRect(237, CY - 13, 8, 26, 2, play_fg);
+    canvas.fillRoundRect(219, CY - 15, 9, 30, 2, play_fg);
+    canvas.fillRoundRect(238, CY - 15, 9, 30, 2, play_fg);
   } else {
-    canvas.fillTriangle(223, CY - 14, 223, CY + 14, 249, CY, play_fg);
+    canvas.fillTriangle(221, CY - 16, 221, CY + 16, 252, CY, play_fg);
   }
 
-  // Next button (cx = 338, r = 28)
+  // Next button (cx = 348, r = 32)
   uint16_t next_bg = (_media_flash_btn == 3) ? blend565(c_bg, accent, 140) : c_bg;
   uint16_t next_bd = (_media_flash_btn == 3) ? accent : c_bd;
-  canvas.fillCircle(338, CY, 28, next_bg);
-  canvas.drawCircle(338, CY, 28, next_bd);
-  canvas.fillTriangle(345, CY, 328, CY - 9, 328, CY + 9, icon_col);
-  canvas.fillRect(346, CY - 9, 4, 18, icon_col);
+  canvas.fillCircle(348, CY, 32, next_bg);
+  canvas.drawCircle(348, CY, 32, next_bd);
+  canvas.fillTriangle(356, CY, 337, CY - 10, 337, CY + 10, icon_col);
+  canvas.fillRect(357, CY - 10, 4, 20, icon_col);
 
-  // Compact Mute pill + volume dial hint
-  uint16_t m_bg = (_media_flash_btn == 4) ? rgb565(90, 36, 46) : rgb565(24, 28, 40);
-  uint16_t m_bd = (_media_flash_btn == 4) ? rgb565(255, 110, 130) : rgb565(70, 84, 108);
-  canvas.fillRoundRect(158, 334, 150, 34, 14, m_bg);
-  canvas.drawRoundRect(158, 334, 150, 34, 14, m_bd);
-  canvas.drawTextCentered(233, 344, "БЕЗ ЗВУКА", rgb565(225, 235, 245), 2);
-
-  canvas.drawTextCentered(233, 376, "КОЛЬЦО: ГРОМКОСТЬ", rgb565(105, 120, 140), 1);
+  // Bottom Volume + Mute pill (118, 354, 230, 48, r=24)
+  uint16_t m_bg = (_media_flash_btn == 4) ? rgb565(90, 36, 46) : rgb565(16, 22, 32);
+  uint16_t m_bd = (_media_flash_btn == 4) ? rgb565(255, 110, 130) : rgb565(64, 78, 102);
+  canvas.fillRoundRect(118, 354, 230, 48, 24, m_bg);
+  canvas.drawRoundRect(118, 354, 230, 48, 24, m_bd);
+  uint8_t lvl = (_media_vol_pct == 0) ? 0 : (_media_vol_pct < 35 ? 1 : (_media_vol_pct < 70 ? 2 : 3));
+  canvas.drawSpeakerIcon(146, 378, lvl, (_media_vol_pct == 0) ? rgb565(255, 105, 120) : icon_col);
+  canvas.fillRoundRect(170, 373, 110, 10, 5, rgb565(34, 44, 60));
+  int16_t fill_w = (int16_t)((int32_t)110 * _media_vol_pct / 100);
+  if (fill_w > 0) {
+    canvas.fillRoundRect(170, 373, fill_w, 10, 5, accent);
+  }
+  char vpct[8];
+  snprintf(vpct, sizeof(vpct), "%u%%", (unsigned)_media_vol_pct);
+  canvas.drawText(290, 371, vpct, rgb565(225, 236, 248), 2);
 }
 
 void AppUI::renderSettings(GfxCanvas &canvas) {
@@ -2037,78 +2446,91 @@ void AppUI::renderSettings(GfxCanvas &canvas) {
   canvas.fillCircle(kx, ky, 13, rgb565(255, 255, 255));
   canvas.fillCircle(kx, ky, 9, dial_col);
 
-  renderTopClock(canvas, 44);
-  canvas.drawTextCentered(233, 68, "НАСТРОЙКИ", rgb565(135, 155, 180), 2);
-  canvas.drawTextCentered(233, 94, "ЯРКОСТЬ", rgb565(150, 160, 175), 1);
+  renderTopClock(canvas, 40);
+  canvas.drawTextCentered(233, 62, "НАСТРОЙКИ", rgb565(135, 155, 180), 2);
+  canvas.drawTextCentered(233, 82, "ЯРКОСТЬ", rgb565(145, 158, 175), 1);
 
   char br_str[16];
   snprintf(br_str, sizeof(br_str), "%u%%", br);
-  canvas.drawTextCentered(233, 112, br_str, dial_col, 4);
+  canvas.drawTextCentered(233, 96, br_str, dial_col, 4);
 
-  // Row 1 (inside r < 170): ЗВУК (83, 174, 144, 60) & СОН (239, 174, 144, 60)
+  // Row 1: ЗВУК (82, 158, 146, 72) & СОН (238, 158, 146, 72)
   uint8_t vol = audio_get_volume_level();
-  uint16_t vol_bg = (vol > 0) ? rgb565(18, 48, 38) : rgb565(42, 22, 28);
+  uint16_t vol_bg = (vol > 0) ? rgb565(18, 46, 38) : rgb565(42, 22, 28);
   uint16_t vol_bd = (vol > 0) ? rgb565(70, 235, 145) : rgb565(185, 75, 90);
   uint16_t vol_fg = (vol > 0) ? rgb565(120, 255, 175) : rgb565(255, 125, 140);
-  canvas.fillRoundRect(83, 174, 144, 60, 16, vol_bg);
-  canvas.drawRoundRect(83, 174, 144, 60, 16, vol_bd);
-  canvas.drawTextCentered(155, 185, "ЗВУК", rgb565(150, 185, 170), 1);
-  canvas.drawTextCentered(155, 204, volumeLabel(vol), vol_fg, 2);
+  canvas.fillRoundRect(82, 158, 146, 72, 18, vol_bg);
+  canvas.drawRoundRect(82, 158, 146, 72, 18, vol_bd);
+  canvas.drawSpeakerIcon(110, 194, vol, vol_fg);
+  canvas.drawTextCentered(176, 176, "ЗВУК", rgb565(150, 185, 170), 1);
+  canvas.drawTextCentered(176, 196, volumeLabel(vol), vol_fg, 2);
 
   bool slp_on = (_sleep_idx > 0);
   uint16_t slp_bg = slp_on ? rgb565(22, 36, 56) : rgb565(28, 30, 38);
   uint16_t slp_bd = slp_on ? rgb565(90, 170, 255) : rgb565(70, 80, 96);
   uint16_t slp_fg = slp_on ? rgb565(160, 215, 255) : rgb565(165, 175, 190);
-  canvas.fillRoundRect(239, 174, 144, 60, 16, slp_bg);
-  canvas.drawRoundRect(239, 174, 144, 60, 16, slp_bd);
-  canvas.drawTextCentered(311, 185, "СОН ЭКРАНА", rgb565(145, 170, 200), 1);
-  canvas.drawTextCentered(311, 204, sleepLabel(_sleep_idx), slp_fg, 2);
+  canvas.fillRoundRect(238, 158, 146, 72, 18, slp_bg);
+  canvas.drawRoundRect(238, 158, 146, 72, 18, slp_bd);
+  canvas.drawMoonIcon(266, 194, slp_fg, slp_bg);
+  canvas.drawTextCentered(332, 176, "СОН", rgb565(145, 170, 200), 1);
+  canvas.drawTextCentered(332, 196, sleepLabel(_sleep_idx), slp_fg, 2);
 
-  // Row 2 (inside r < 170): BT (83, 246, 144, 60) & НАЙТИ ТЕЛ (239, 246, 144, 60)
+  // Row 2: BT / УВЕД (82, 240, 146, 72) & ТЕЛ (238, 240, 146, 72)
   bool bt_conn = ble_is_connected();
   bool bt_ready = ble_is_chronos_ready();
   uint8_t hcnt = ble_get_history_count();
-  uint16_t bt_bg = bt_ready ? rgb565(18, 44, 62) : (bt_conn ? rgb565(48, 34, 14) : rgb565(24, 28, 38));
-  uint16_t bt_bd = bt_ready ? rgb565(60, 185, 255) : (bt_conn ? rgb565(255, 185, 40) : rgb565(65, 78, 95));
-  uint16_t bt_fg = bt_ready ? rgb565(100, 225, 255) : (bt_conn ? rgb565(255, 205, 80) : rgb565(175, 190, 210));
-  canvas.fillRoundRect(83, 246, 144, 60, 16, bt_bg);
-  canvas.drawRoundRect(83, 246, 144, 60, 16, bt_bd);
-  canvas.drawTextCentered(155, 257, (hcnt > 0) ? "УВЕДОМЛ." : "BLUETOOTH", rgb565(140, 175, 205), 1);
+  uint16_t bt_bg = (hcnt > 0) ? rgb565(46, 36, 16) : bt_ready ? rgb565(18, 44, 62) : (bt_conn ? rgb565(48, 34, 14) : rgb565(24, 28, 38));
+  uint16_t bt_bd = (hcnt > 0) ? rgb565(255, 185, 55) : bt_ready ? rgb565(60, 185, 255) : (bt_conn ? rgb565(255, 185, 40) : rgb565(65, 78, 95));
+  uint16_t bt_fg = (hcnt > 0) ? rgb565(255, 215, 110) : bt_ready ? rgb565(100, 225, 255) : (bt_conn ? rgb565(255, 205, 80) : rgb565(175, 190, 210));
+  canvas.fillRoundRect(82, 240, 146, 72, 18, bt_bg);
+  canvas.drawRoundRect(82, 240, 146, 72, 18, bt_bd);
+  if (hcnt > 0) {
+    canvas.drawBellIcon(110, 276, bt_fg);
+  } else {
+    canvas.drawBluetoothIcon(110, 276, bt_fg);
+  }
+  canvas.drawTextCentered(176, 258, (hcnt > 0) ? "УВЕД." : "BT", rgb565(145, 175, 205), 1);
 
   char line[24];
   if (hcnt > 0) {
-    snprintf(line, sizeof(line), "BT (%u)", (unsigned)hcnt);
+    snprintf(line, sizeof(line), "%u ШТ", (unsigned)hcnt);
   } else if (bt_ready) {
     snprintf(line, sizeof(line), "OK");
   } else if (bt_conn) {
-    snprintf(line, sizeof(line), "CHRONOS");
+    snprintf(line, sizeof(line), "СВЯЗЬ");
   } else {
     snprintf(line, sizeof(line), "ЖДЕТ");
   }
-  canvas.drawTextCentered(155, 276, line, bt_fg, 2);
+  canvas.drawTextCentered(176, 278, line, bt_fg, 2);
 
   bool fp = ble_is_find_phone_active();
   uint16_t fp_bg = fp ? rgb565(75, 36, 16) : rgb565(24, 28, 40);
   uint16_t fp_bd = fp ? rgb565(255, 160, 50) : (bt_ready ? rgb565(75, 95, 125) : rgb565(50, 58, 72));
   uint16_t fp_fg = fp ? rgb565(255, 205, 95) : (bt_ready ? rgb565(215, 230, 245) : rgb565(115, 128, 145));
-  canvas.fillRoundRect(239, 246, 144, 60, 16, fp_bg);
-  canvas.drawRoundRect(239, 246, 144, 60, 16, fp_bd);
-  canvas.drawTextCentered(311, 257, "ТЕЛЕФОН", rgb565(150, 168, 190), 1);
-  canvas.drawTextCentered(311, 276, fp ? "ЗВОНИТ!" : "НАЙТИ", fp_fg, 2);
+  canvas.fillRoundRect(238, 240, 146, 72, 18, fp_bg);
+  canvas.drawRoundRect(238, 240, 146, 72, 18, fp_bd);
+  canvas.drawPhoneIcon(266, 276, fp_fg, fp);
+  canvas.drawTextCentered(332, 258, "ТЕЛ.", rgb565(150, 168, 190), 1);
+  canvas.drawTextCentered(332, 278, fp ? "ЗВОНИТ!" : "НАЙТИ", fp_fg, 2);
 
-  canvas.drawTextCentered(233, 336, "КОЛЬЦО: ЯРКОСТЬ", rgb565(115, 128, 145), 1);
+  // Row 3: Quick Screen-Off pill (128, 324, 210, 50, r=24)
+  uint16_t off_bg = rgb565(18, 24, 38);
+  uint16_t off_bd = rgb565(82, 118, 168);
+  uint16_t off_fg = rgb565(185, 212, 245);
+  canvas.fillRoundRect(128, 324, 210, 50, 24, off_bg);
+  canvas.drawRoundRect(128, 324, 210, 50, 24, off_bd);
+  canvas.drawMoonIcon(158, 349, off_fg, off_bg);
+  canvas.drawTextCentered(244, 342, "ПОГАСИТЬ", off_fg, 2);
 }
 
 void AppUI::renderBottomNav(GfxCanvas &canvas) {
-  canvas.fillRoundRect(102, 392, 262, 40, 20, 0);
-  canvas.drawRoundRect(102, 392, 262, 40, 20, rgb565(50, 60, 76));
-
-  canvas.drawTextCentered(126, 405, "<", rgb565(180, 195, 215), 2);
-  canvas.drawTextCentered(340, 405, ">", rgb565(180, 195, 215), 2);
-
   for (int i = 0; i < (int)ScreenId::COUNT; ++i) {
-    int16_t cx = 177 + i * 28;
+    int16_t cx = 193 + i * 20;
     bool active = (i == (int)_screen);
-    canvas.fillCircle(cx, 412, active ? 7 : 4, active ? rgb565(0, 230, 255) : rgb565(80, 92, 110));
+    if (active) {
+      canvas.fillRoundRect(cx - 9, 443, 18, 6, 3, rgb565(0, 230, 255));
+    } else {
+      canvas.fillCircle(cx, 446, 3, rgb565(65, 78, 96));
+    }
   }
 }
