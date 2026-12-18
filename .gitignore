@@ -1,0 +1,7 @@
+**/.pio/
+**/managed_components/
+**/build/
+**/sdkconfig.esp32s3_amoled.old
+*.elf
+*.bin
+*.map

@@ -1,0 +1,2114 @@
+#include "app_ui.h"
+#include "board_config.h"
+#include "ble_notify.h"
+#include "bsp_audio.h"
+
+#include <Arduino.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static constexpr uint16_t SLEEP_TIMEOUTS[5] = { 0, 15, 30, 60, 15 };
+
+static bool hitRect(int16_t x, int16_t y, int16_t rx, int16_t ry, int16_t rw, int16_t rh) {
+  return (x >= rx && x < rx + rw && y >= ry && y < ry + rh);
+}
+
+static bool hitOuterRing(int16_t x, int16_t y) {
+  if (y >= 380) return false;
+  float dx = (float)(x - 233);
+  float dy = (float)(y - 233);
+  float r = sqrtf(dx * dx + dy * dy);
+  return (r >= 170.0f && r <= 235.0f);
+}
+
+static float computeDialAngleDeg(int16_t x, int16_t y) {
+  float dx = (float)(x - 233);
+  float dy = (float)(y - 233);
+  float deg = atan2f(dx, -dy) * 57.2957795f;
+  if (deg < 0.0f) deg += 360.0f;
+  return deg;
+}
+
+static uint16_t moodColor(uint8_t mood) {
+  static const uint16_t MOOD_COLORS[5] = {
+    rgb565(0, 225, 255),   // РАДОСТЬ
+    rgb565(255, 185, 35),  // ИНТЕРЕС
+    rgb565(75, 255, 140),  // КРУТОЙ
+    rgb565(255, 85, 175),  // ЛЮБОВЬ
+    rgb565(120, 140, 255)  // СОННЫЙ
+  };
+  return MOOD_COLORS[mood % 5];
+}
+
+static const char *moodLabel(uint8_t mood) {
+  static const char *LABELS[5] = { "РАДОСТЬ", "ИНТЕРЕС", "КРУТОЙ", "ЛЮБОВЬ", "СОННЫЙ" };
+  return LABELS[mood % 5];
+}
+
+static const char *weatherCondLabel(uint8_t icon) {
+  switch (icon) {
+    case 0:  return "ПЕРЕМЕННО";
+    case 1:  return "ЯСНО";
+    case 2:  return "СНЕГ";
+    case 3:  return "ДОЖДЬ";
+    case 4:  return "ОБЛАЧНО";
+    case 5:  return "ШТОРМ";
+    case 6:  return "ВЕТЕР";
+    case 7:  return "ТУМАН";
+    default: return "";
+  }
+}
+
+static const char *volumeLabel(uint8_t lvl) {
+  static const char *LABELS[4] = { "ВЫКЛ", "ТИХО", "СРЕД", "МАКС" };
+  return LABELS[lvl % 4];
+}
+
+static const char *sleepLabel(uint8_t idx) {
+  static const char *LABELS[5] = { "ВЫКЛ", "15 СЕК", "30 СЕК", "60 СЕК", "ЭКО" };
+  return LABELS[idx % 5];
+}
+
+static const char *dowShortRu(uint8_t dow) {
+  static const char *DAYS[7] = { "ВС", "ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ" };
+  return DAYS[dow % 7];
+}
+
+static bool formatDateRu(char *out, size_t out_sz) {
+  static const char *MONTHS[12] = {
+    "ЯНВ", "ФЕВ", "МАР", "АПР", "МАЙ", "ИЮН",
+    "ИЮЛ", "АВГ", "СЕН", "ОКТ", "НОЯ", "ДЕК"
+  };
+  uint8_t dow = 0, day = 1, mon = 0;
+  if (!bsp_date_get(dow, day, mon)) return false;
+  snprintf(out, out_sz, "%s  %u %s", dowShortRu(dow), (unsigned)day, MONTHS[mon % 12]);
+  return true;
+}
+
+static uint16_t formatBatteryBadge(char *out, size_t out_sz, uint8_t pct, PowerState pstate) {
+  bool chg = (pstate == PowerState::CHARGING);
+  bool usb = (pstate == PowerState::USB_ONLY);
+  if (usb) {
+    snprintf(out, out_sz, "СЕТЬ");
+  } else if (chg) {
+    snprintf(out, out_sz, "%u%%+", pct);
+  } else {
+    snprintf(out, out_sz, "%u%%", pct);
+  }
+  return usb         ? rgb565(0, 215, 255)
+       : chg         ? rgb565(80, 250, 140)
+       : (pct < 20)  ? rgb565(255, 80, 95)
+                     : rgb565(225, 235, 245);
+}
+
+bool AppUI::init() {
+  uint8_t sidx = bsp_nvs_get_u8("sleep_idx", 2);
+  if (sidx > 4) sidx = 2;
+  _sleep_idx = sidx;
+
+  _mood = (uint8_t)(bsp_nvs_get_u8("mood", 0) % 5);
+
+  uint8_t t0 = bsp_nvs_get_u8("tmr0", 25);
+  uint8_t t1 = bsp_nvs_get_u8("tmr1", 5);
+  if (t0 < 1 || t0 > 60) t0 = 25;
+  if (t1 < 1 || t1 > 60) t1 = 5;
+  _timer_custom_sec[0] = (float)t0 * 60.0f;
+  _timer_custom_sec[1] = (float)t1 * 60.0f;
+  _timer_sec = _timer_custom_sec[0];
+
+  _last_activity_ms = millis();
+  _last_charging = bsp_batt_is_charging();
+  requestFullRedraw();
+  return true;
+}
+
+const char *AppUI::currentScreenName() const {
+  switch (_screen) {
+    case ScreenId::EYES:     return "EYES";
+    case ScreenId::TIMER:    return "TIMER";
+    case ScreenId::MEDIA:    return "MEDIA";
+    case ScreenId::CLOCK:    return "CLOCK";
+    case ScreenId::SETTINGS: return "SETTINGS";
+    default:                 return "UNKNOWN";
+  }
+}
+
+void AppUI::switchScreen(int delta) {
+  int next = ((int)_screen + delta + (int)ScreenId::COUNT) % (int)ScreenId::COUNT;
+  setScreen((ScreenId)next);
+}
+
+static uint16_t musicAccentColor(const BleMusic &m) {
+  if (!m.valid) return rgb565(0, 215, 255);
+  uint32_t cols[2] = { m.fg_rgb & 0xFFFFFFu, m.bg_rgb & 0xFFFFFFu };
+  for (int i = 0; i < 2; ++i) {
+    uint8_t r = (uint8_t)((cols[i] >> 16) & 0xFF);
+    uint8_t g = (uint8_t)((cols[i] >> 8) & 0xFF);
+    uint8_t b = (uint8_t)(cols[i] & 0xFF);
+    uint8_t mx = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+    uint8_t mn = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+    if (mx >= 60 && (mx - mn) >= 24) {
+      if (mx < 180) {
+        float k = 195.0f / (float)mx;
+        int ri = (int)(r * k); if (ri > 255) ri = 255;
+        int gi = (int)(g * k); if (gi > 255) gi = 255;
+        int bi = (int)(b * k); if (bi > 255) bi = 255;
+        r = (uint8_t)ri; g = (uint8_t)gi; b = (uint8_t)bi;
+      }
+      return rgb565(r, g, b);
+    }
+  }
+  return m.playing ? rgb565(65, 235, 165) : rgb565(0, 215, 255);
+}
+
+static void drawMarqueeText(GfxCanvas &canvas, int16_t x0, int16_t y, int16_t box_w,
+                            const char *str, uint16_t color, uint8_t scale, float anim_t) {
+  if (!str || !*str) return;
+  int16_t tw = canvas.measureTextWidth(str, scale);
+  if (tw <= box_w) {
+    canvas.drawTextCentered(x0 + box_w / 2, y, str, color, scale);
+    return;
+  }
+  constexpr float SPEED_PX_S = 28.0f;
+  constexpr float PAUSE_S = 1.6f;
+  constexpr int16_t GAP_PX = 42;
+  int16_t cycle_px = tw + GAP_PX;
+  float scroll_s = (float)cycle_px / SPEED_PX_S;
+  float period_s = PAUSE_S + scroll_s;
+  float t = fmodf(anim_t, period_s);
+  int16_t offset = (t > PAUSE_S) ? (int16_t)((t - PAUSE_S) * SPEED_PX_S) : 0;
+  int16_t x = x0 - offset;
+  canvas.drawTextClipped(x, y, x0, x0 + box_w, str, color, scale);
+  if (x + tw + GAP_PX < x0 + box_w) {
+    canvas.drawTextClipped(x + tw + GAP_PX, y, x0, x0 + box_w, str, color, scale);
+  }
+}
+
+void AppUI::setScreen(ScreenId s) {
+  _screen = s;
+  _swipe_consumed = true;
+  _dial_dragging = false;
+  _timer_ring_dragging = false;
+  _media_vol_dragging = false;
+  requestFullRedraw();
+}
+
+bool AppUI::handleBottomNavTap(int16_t x, int16_t y) {
+  if (y < 376 || y > 452) return false;
+
+  if (hitRect(x, y, 82, 376, 80, 74)) {
+    switchScreen(-1);
+    return true;
+  }
+  if (hitRect(x, y, 304, 376, 80, 74)) {
+    switchScreen(1);
+    return true;
+  }
+  for (int i = 0; i < (int)ScreenId::COUNT; ++i) {
+    int16_t dx = 177 + i * 28;
+    if (hitRect(x, y, dx - 14, 382, 28, 62)) {
+      setScreen((ScreenId)i);
+      return true;
+    }
+  }
+  return false;
+}
+
+static uint16_t timerAccentColor(uint8_t mode) {
+  return (mode == 0) ? rgb565(0, 215, 255)
+       : (mode == 1) ? rgb565(65, 245, 135)
+                     : rgb565(255, 190, 45);
+}
+
+static void saveTimerNvs(uint8_t mode, float sec) {
+  if (mode >= 2) return;
+  uint8_t mins = (uint8_t)(sec / 60.0f + 0.5f);
+  if (mins < 1) mins = 1;
+  if (mins > 60) mins = 60;
+  bsp_nvs_set_u8(mode == 0 ? "tmr0" : "tmr1", mins);
+}
+
+bool AppUI::handleTopStatusTap(int16_t x, int16_t y, uint32_t now_ms) {
+  if (_screen == ScreenId::CLOCK || _screen == ScreenId::SETTINGS) return false;
+  if (!hitRect(x, y, 108, 44, 250, 52)) return false;
+  if (x >= 262) {
+    setScreen((_timer_running || _timer_alarm_active) ? ScreenId::TIMER : ScreenId::CLOCK);
+    return true;
+  }
+  if (ble_get_history_count() > 0) {
+    ble_show_notification_popup(now_ms, 0);
+    requestFullRedraw();
+    return true;
+  }
+  return false;
+}
+
+void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool boot_pressed) {
+  bool chg_now = bsp_batt_is_charging();
+  bool chg_started = (chg_now && !_last_charging);
+  _last_charging = chg_now;
+  if (chg_started) {
+    _bounce_amt = 1.0f;
+    audio_play(SoundId::CHARGE);
+  }
+
+  uint32_t ncnt = ble_get_notif_count();
+  bool notif_arrived = (ncnt != _last_notif_count);
+  if (notif_arrived) {
+    _last_notif_count = ncnt;
+    _bounce_amt = 1.0f;
+    requestFullRedraw();
+  }
+
+  uint32_t nver = ble_get_nav_version();
+  if (nver != _last_nav_ver) {
+    _last_nav_ver = nver;
+    _nav_dismissed = false;
+  }
+
+  bool call_active = ble_is_call_active();
+  bool ble_wake = ble_consume_wake_event();
+  bool boot_edge = (boot_pressed && !_prev_boot);
+  bool boot_released = (!boot_pressed && _prev_boot);
+  if (boot_edge) {
+    _boot_press_ms = now_ms;
+    _boot_long_handled = false;
+  }
+  bool boot_active = boot_pressed && !_boot_long_handled;
+  bool wake_trigger = notif_arrived || ble_wake || boot_edge || chg_started || call_active;
+
+  if (touch.pressed || boot_active || wake_trigger) {
+    _last_activity_ms = now_ms;
+  }
+
+  if (_power_mode != DisplayPowerMode::ON) {
+    _last_touch = {};
+    TouchState no_touch = {};
+    updateEyes(dt_sec, no_touch, false);
+    updateTimer(dt_sec, now_ms, no_touch, false, false, 0, 0);
+
+    if (touch.pressed || wake_trigger || _timer_alarm_active) {
+      _power_mode = DisplayPowerMode::ON;
+      bsp_set_idle_dim(false);
+      bsp_set_low_power_cpu(false);
+      bsp_set_display_power(DisplayPowerMode::ON);
+      requestFullRedraw();
+      if (touch.pressed) {
+        _wake_swallow_touch = true;
+      }
+      if (boot_edge) {
+        _boot_long_handled = true;
+      }
+    } else if (_power_mode == DisplayPowerMode::AOD_DIM && (now_ms - _aod_enter_ms) >= 30000UL) {
+      _power_mode = DisplayPowerMode::PANEL_OFF;
+      _panel_off_ms = now_ms;
+      bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
+    } else if (_power_mode == DisplayPowerMode::PANEL_OFF && _sleep_idx == 4 && !_timer_running &&
+               bsp_batt_get_power_state() == PowerState::BATTERY && (now_ms - _panel_off_ms) >= 180000UL) {
+      ble_stop();
+      bsp_enter_deep_sleep();
+    }
+    _prev_touch = touch.pressed;
+    _prev_boot = boot_pressed;
+    return;
+  }
+
+  if (_wake_swallow_touch) {
+    _last_touch = {};
+    TouchState no_touch = {};
+    updateEyes(dt_sec, no_touch, false);
+    updateTimer(dt_sec, now_ms, no_touch, false, false, 0, 0);
+    if (!touch.pressed) {
+      _wake_swallow_touch = false;
+    }
+    _prev_touch = touch.pressed;
+    _prev_boot = boot_pressed;
+    return;
+  }
+
+  _last_touch = touch;
+
+  if (boot_pressed && !_boot_long_handled && (now_ms - _boot_press_ms) >= 800UL) {
+    _boot_long_handled = true;
+    _power_mode = DisplayPowerMode::PANEL_OFF;
+    _panel_off_ms = now_ms;
+    _dial_dragging = false;
+    _timer_ring_dragging = false;
+    _media_vol_dragging = false;
+    bsp_set_idle_dim(false);
+    bsp_set_low_power_cpu(true);
+    bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
+    _prev_touch = touch.pressed;
+    _prev_boot = boot_pressed;
+    return;
+  }
+
+  if (boot_released && !_boot_long_handled) {
+    if (_timer_alarm_active) {
+      _timer_alarm_active = false;
+      bsp_led_set(false);
+      _timer_sec = _timer_custom_sec[_timer_mode];
+      requestFullRedraw();
+    } else if (call_active) {
+      ble_dismiss_call();
+      requestFullRedraw();
+    } else if (_weather_popup) {
+      _weather_popup = false;
+      requestFullRedraw();
+    } else if (ble_has_active_popup(now_ms)) {
+      ble_dismiss_popup();
+      requestFullRedraw();
+    } else {
+      switchScreen(1);
+    }
+  }
+  _prev_boot = boot_pressed;
+
+  bool just_pressed = touch.pressed && !_prev_touch;
+  bool just_released = !touch.pressed && _prev_touch;
+  bool popup_active = ble_has_active_popup(now_ms);
+  BleNav nv = {};
+  bool nav_active = ble_get_nav(nv) && !_nav_dismissed;
+
+  if (just_pressed) {
+    _swipe_consumed = false;
+    _tap_handled_on_press = false;
+
+    if (call_active) {
+      ble_dismiss_call();
+      requestFullRedraw();
+      _swipe_consumed = true;
+      _tap_handled_on_press = true;
+    } else if (_weather_popup) {
+      _weather_popup = false;
+      requestFullRedraw();
+      _swipe_consumed = true;
+      _tap_handled_on_press = true;
+    } else if (nav_active) {
+      _nav_dismissed = true;
+      requestFullRedraw();
+      _swipe_consumed = true;
+      _tap_handled_on_press = true;
+    } else if (popup_active) {
+      uint8_t hcnt = ble_get_history_count();
+      if (hcnt > 1 && hitRect(touch.x, touch.y, 64, 298, 92, 58)) {
+        ble_step_popup(-1, now_ms);
+      } else if (hcnt > 1 && hitRect(touch.x, touch.y, 310, 298, 92, 58)) {
+        ble_step_popup(1, now_ms);
+      } else {
+        ble_dismiss_popup();
+      }
+      requestFullRedraw();
+      _swipe_consumed = true;
+      _tap_handled_on_press = true;
+    } else if (handleBottomNavTap(touch.x, touch.y)) {
+      _swipe_consumed = true;
+      _tap_handled_on_press = true;
+    } else if (_screen == ScreenId::SETTINGS && hitOuterRing(touch.x, touch.y)) {
+      _dial_dragging = true;
+    } else if (_screen == ScreenId::MEDIA && hitOuterRing(touch.x, touch.y)) {
+      _media_vol_dragging = true;
+    } else if (_screen == ScreenId::TIMER && !_timer_running && !_timer_alarm_active &&
+               (_timer_mode == 0 || _timer_mode == 1) && hitOuterRing(touch.x, touch.y)) {
+      _timer_ring_dragging = true;
+    }
+  }
+
+  bool any_overlay = call_active || _weather_popup || nav_active || popup_active;
+  if (!any_overlay && touch.swipe_dir != 0 && !_swipe_consumed &&
+      !_dial_dragging && !_timer_ring_dragging && !_media_vol_dragging) {
+    switchScreen(touch.swipe_dir);
+  }
+
+  bool quick_tap = false;
+  int16_t tap_x = touch.x;
+  int16_t tap_y = touch.y;
+  if (touch.tapped) {
+    if (_tap_handled_on_press) {
+      _tap_handled_on_press = false;
+    } else if (call_active) {
+      ble_dismiss_call();
+      requestFullRedraw();
+      _swipe_consumed = true;
+    } else if (_weather_popup) {
+      _weather_popup = false;
+      requestFullRedraw();
+      _swipe_consumed = true;
+    } else if (popup_active) {
+      ble_dismiss_popup();
+      requestFullRedraw();
+      _swipe_consumed = true;
+    } else if (handleBottomNavTap(touch.tap_x, touch.tap_y) || handleTopStatusTap(touch.tap_x, touch.tap_y, now_ms)) {
+      _swipe_consumed = true;
+    } else if (!_swipe_consumed) {
+      BleWeather w = {};
+      bool has_w = ble_get_weather(w);
+      if (has_w && ((_screen == ScreenId::EYES && hitRect(touch.tap_x, touch.tap_y, 70, 326, 326, 38)) ||
+                    (_screen == ScreenId::MEDIA && !_media_vol_dragging && hitRect(touch.tap_x, touch.tap_y, 70, 96, 326, 30)) ||
+                    (_screen == ScreenId::CLOCK && hitRect(touch.tap_x, touch.tap_y, 70, 218, 326, 36)))) {
+        _weather_popup = true;
+        audio_play(SoundId::CLICK);
+        requestFullRedraw();
+        _swipe_consumed = true;
+      } else {
+        quick_tap = true;
+        tap_x = touch.tap_x;
+        tap_y = touch.tap_y;
+      }
+    }
+  }
+
+  switch (_screen) {
+    case ScreenId::EYES:
+      updateEyes(dt_sec, touch, quick_tap);
+      updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
+      break;
+    case ScreenId::TIMER:
+      updateTimer(dt_sec, now_ms, touch, just_released, quick_tap, tap_x, tap_y);
+      break;
+    case ScreenId::MEDIA:
+      updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
+      updateMedia(dt_sec, now_ms, touch, just_released, quick_tap, tap_x, tap_y);
+      break;
+    case ScreenId::CLOCK:
+      updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
+      updateClock(quick_tap, tap_x, tap_y);
+      break;
+    case ScreenId::SETTINGS:
+      updateTimer(dt_sec, now_ms, touch, false, false, 0, 0);
+      updateSettings(now_ms, touch, just_released, quick_tap, tap_x, tap_y);
+      break;
+    default:
+      break;
+  }
+
+  if (just_released && !touch.tapped) {
+    _tap_handled_on_press = false;
+  }
+  _prev_touch = touch.pressed;
+
+  bool active_interact = touch.pressed || _dial_dragging || _media_vol_dragging ||
+                         _timer_ring_dragging || ((now_ms - _last_activity_ms) < 2000UL);
+  bsp_set_low_power_cpu(!active_interact);
+
+  bool idle_dim_now = !any_overlay && !_timer_alarm_active && !touch.pressed &&
+                      ((now_ms - _last_activity_ms) >= 10000UL);
+  bsp_set_idle_dim(idle_dim_now);
+
+  uint16_t timeout_s = SLEEP_TIMEOUTS[_sleep_idx % 5];
+  if (timeout_s > 0 && !any_overlay && !_timer_alarm_active && !touch.pressed &&
+      (now_ms - _last_activity_ms) >= (uint32_t)timeout_s * 1000UL) {
+    _power_mode = DisplayPowerMode::AOD_DIM;
+    _aod_enter_ms = now_ms;
+    _dial_dragging = false;
+    _timer_ring_dragging = false;
+    _media_vol_dragging = false;
+    bsp_set_idle_dim(false);
+    bsp_set_low_power_cpu(true);
+    bsp_set_display_power(DisplayPowerMode::AOD_DIM);
+    requestFullRedraw();
+  }
+}
+
+bool AppUI::eyesAnimating() const {
+  if (_last_touch.pressed ||
+      fabsf(_gaze_x - _target_gaze_x) >= 0.25f ||
+      fabsf(_gaze_y - _target_gaze_y) >= 0.25f ||
+      (_bounce_amt > 0.01f) || (_blink_amt > 0.01f)) {
+    return true;
+  }
+  BleMusic m = {};
+  if (ble_get_music(m) && m.playing) return true;
+  BleWeather w = {};
+  if (ble_get_weather(w) && (w.icon == 2 || w.icon == 3 || w.icon == 5)) return true;
+  return false;
+}
+
+uint16_t AppUI::recommendedFrameDelayMs(uint32_t now_ms) const {
+  if (_power_mode != DisplayPowerMode::ON) {
+    return 200;
+  }
+  bool active_anim = _last_touch.pressed || (_bounce_amt > 0.01f) || (_blink_amt > 0.01f) ||
+                     _timer_alarm_active || (_timer_flash_btn != 0) ||
+                     ble_is_call_active() || ((now_ms - _last_activity_ms) < 2000UL);
+  if (active_anim) {
+    return 16;
+  }
+  switch (_screen) {
+    case ScreenId::EYES:
+      return eyesAnimating() ? 25 : 200;
+    case ScreenId::TIMER:
+      return (_timer_mode == 2 && _timer_running) ? 50 : 200;
+    case ScreenId::MEDIA: {
+      BleMusic m = {};
+      return (ble_get_music(m) && m.playing) ? 90 : 200;
+    }
+    default:
+      return 200;
+  }
+}
+
+void AppUI::updateEyes(float dt_sec, const TouchState &touch, bool tap_event) {
+  if (touch.pressed && !_swipe_consumed) {
+    float nx = (float)(touch.x - 233) / 170.0f;
+    float ny = (float)(touch.y - 210) / 170.0f;
+    if (nx < -1.0f) nx = -1.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (ny < -1.0f) ny = -1.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    _target_gaze_x = nx * 24.0f;
+    _target_gaze_y = ny * 20.0f;
+    _saccade_timer = 1.8f;
+  } else {
+    _saccade_timer -= dt_sec;
+    if (_saccade_timer <= 0.0f) {
+      static const int8_t SACCADE_X[8] = { 0, 12, 0, -12, 7, 0, -8, 10 };
+      static const int8_t SACCADE_Y[8] = { 0, -3, 0, 2, 5, 0, -5, 4 };
+      _saccade_step = (uint8_t)((_saccade_step + 1) % 8);
+      _target_gaze_x = (float)SACCADE_X[_saccade_step];
+      _target_gaze_y = (float)SACCADE_Y[_saccade_step];
+      _saccade_timer = 2.4f + (float)(_saccade_step % 3) * 0.9f;
+    }
+  }
+
+  if (tap_event) {
+    _mood = (_mood + 1) % 5;
+    _bounce_amt = 1.0f;
+    bsp_nvs_set_u8("mood", _mood);
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+  }
+
+  float lerp = 1.0f - expf(-dt_sec * 14.0f);
+  _gaze_x += (_target_gaze_x - _gaze_x) * lerp;
+  _gaze_y += (_target_gaze_y - _gaze_y) * lerp;
+  if (fabsf(_target_gaze_x - _gaze_x) < 0.25f) _gaze_x = _target_gaze_x;
+  if (fabsf(_target_gaze_y - _gaze_y) < 0.25f) _gaze_y = _target_gaze_y;
+
+  if (_bounce_amt > 0.0f) {
+    _bounce_amt -= dt_sec * 4.5f;
+    if (_bounce_amt < 0.0f) _bounce_amt = 0.0f;
+  }
+
+  _blink_timer -= dt_sec;
+  if (_blink_timer <= 0.0f) {
+    _blink_amt = 1.0f;
+    _blink_timer = (_mood == 4) ? 1.8f : 3.4f;
+  }
+  if (_blink_amt > 0.0f) {
+    _blink_amt -= dt_sec * 6.5f;
+    if (_blink_amt < 0.0f) _blink_amt = 0.0f;
+  }
+}
+
+void AppUI::updateTimer(float dt_sec, uint32_t now_ms, const TouchState &touch, bool just_released,
+                        bool tap_event, int16_t tx, int16_t ty) {
+  if (_timer_flash_btn != 0 && (int32_t)(now_ms - _timer_flash_until_ms) >= 0) {
+    _timer_flash_btn = 0;
+  }
+
+  if (just_released) {
+    if (_timer_ring_dragging && (_timer_mode == 0 || _timer_mode == 1)) {
+      saveTimerNvs(_timer_mode, _timer_custom_sec[_timer_mode]);
+    }
+    _timer_ring_dragging = false;
+  }
+
+  if (_timer_alarm_active) {
+    if ((now_ms - _timer_alarm_start_ms) >= 30000UL) {
+      _timer_alarm_active = false;
+      bsp_led_set(false);
+      _timer_sec = (_timer_mode < 2) ? _timer_custom_sec[_timer_mode] : 0.0f;
+      requestFullRedraw();
+    } else {
+      bsp_led_set(((now_ms / 250u) % 2u) == 0);
+      if ((now_ms - _timer_last_beep_ms) >= 2800UL) {
+        _timer_last_beep_ms = now_ms;
+        audio_play(SoundId::TIMER_ALARM);
+      }
+    }
+  }
+
+  if (_timer_running) {
+    if (_timer_mode == 2) {
+      _timer_sec += dt_sec;
+      if (_timer_sec >= 5999.9f) _timer_sec = 0.0f;
+    } else {
+      _timer_sec -= dt_sec;
+      if (_timer_sec <= 0.0f) {
+        _timer_sec = 0.0f;
+        _timer_running = false;
+        _timer_alarm_active = true;
+        _timer_alarm_start_ms = now_ms;
+        _timer_last_beep_ms = now_ms;
+        if (_timer_mode == 0 && _timer_pomo_count < 99) {
+          _timer_pomo_count++;
+        }
+        audio_play(SoundId::TIMER_ALARM);
+        if (_screen != ScreenId::TIMER) {
+          setScreen(ScreenId::TIMER);
+        } else {
+          requestFullRedraw();
+        }
+      }
+    }
+  } else if (_timer_ring_dragging && touch.pressed && !_timer_alarm_active && (_timer_mode == 0 || _timer_mode == 1)) {
+    float deg = computeDialAngleDeg(touch.x, touch.y);
+    float shifted = fmodf(deg + 150.0f, 360.0f);
+    if (shifted <= 315.0f) {
+      float norm = shifted / 300.0f;
+      if (norm > 1.0f) norm = 1.0f;
+      int mins = 1 + (int)roundf(norm * 59.0f);
+      if (mins < 1) mins = 1;
+      if (mins > 60) mins = 60;
+      float sec = (float)mins * 60.0f;
+      if (_timer_sec != sec) {
+        _timer_custom_sec[_timer_mode] = sec;
+        _timer_sec = sec;
+        requestFullRedraw();
+      }
+    }
+    return;
+  }
+
+  if (!tap_event) return;
+
+  if (_timer_alarm_active) {
+    if (_timer_mode < 2 && hitRect(tx, ty, 272, 290, 96, 58)) {
+      _timer_alarm_active = false;
+      bsp_led_set(false);
+      _timer_mode = (_timer_mode == 0) ? 1 : 0;
+      _timer_sec = _timer_custom_sec[_timer_mode];
+      _timer_running = true;
+      _timer_flash_btn = 3;
+      _timer_flash_until_ms = now_ms + 160;
+    } else {
+      _timer_alarm_active = false;
+      bsp_led_set(false);
+      _timer_sec = (_timer_mode < 2) ? _timer_custom_sec[_timer_mode] : 0.0f;
+      _timer_flash_btn = 2;
+      _timer_flash_until_ms = now_ms + 160;
+    }
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+    return;
+  }
+
+  // Mode cycle: header tap OR right "РЕЖИМ" pill
+  if (hitRect(tx, ty, 130, 98, 206, 34) || hitRect(tx, ty, 272, 290, 96, 58)) {
+    _timer_running = false;
+    bsp_led_set(false);
+    _timer_mode = (_timer_mode + 1) % 3;
+    _timer_sec = (_timer_mode < 2) ? _timer_custom_sec[_timer_mode] : 0.0f;
+    _timer_lap_count = 0;
+    _timer_flash_btn = 3;
+    _timer_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+    return;
+  }
+
+  // Center circular Play/Pause
+  if (hitRect(tx, ty, 195, 281, 76, 76)) {
+    if (_timer_mode < 2 && _timer_sec <= 0.0f) {
+      _timer_sec = _timer_custom_sec[_timer_mode];
+    }
+    _timer_running = !_timer_running;
+    _timer_flash_btn = 2;
+    _timer_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+    return;
+  }
+
+  // Left pill: Lap (stopwatch running) or Reset
+  if (hitRect(tx, ty, 98, 290, 96, 58)) {
+    if (_timer_mode == 2 && _timer_running) {
+      _timer_laps[2] = _timer_laps[1];
+      _timer_laps[1] = _timer_laps[0];
+      _timer_laps[0] = _timer_sec;
+      if (_timer_lap_count < 99) _timer_lap_count++;
+    } else {
+      _timer_running = false;
+      _timer_sec = (_timer_mode < 2) ? _timer_custom_sec[_timer_mode] : 0.0f;
+      if (_timer_mode == 2) _timer_lap_count = 0;
+    }
+    _timer_flash_btn = 1;
+    _timer_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+    return;
+  }
+
+  // Middle contextual pills (y = 236..276)
+  if (_timer_mode < 2 && _timer_running) {
+    if (hitRect(tx, ty, 141, 236, 90, 40)) {
+      _timer_sec -= 60.0f;
+      if (_timer_sec < 10.0f) _timer_sec = 10.0f;
+      _timer_flash_btn = 4;
+      _timer_flash_until_ms = now_ms + 150;
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+    } else if (hitRect(tx, ty, 235, 236, 90, 40)) {
+      _timer_sec += 60.0f;
+      if (_timer_sec > 3600.0f) _timer_sec = 3600.0f;
+      _timer_flash_btn = 5;
+      _timer_flash_until_ms = now_ms + 150;
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+    }
+    return;
+  }
+
+  if (_timer_mode < 2 && !_timer_running) {
+    float step = (_timer_mode == 0) ? 60.0f : 30.0f;
+    float min_s = (_timer_mode == 0) ? 60.0f : 30.0f;
+    float p3_s = (_timer_mode == 0) ? 600.0f : 180.0f;
+    float p4_s = (_timer_mode == 0) ? 1500.0f : 300.0f;
+    bool changed = false;
+
+    if (hitRect(tx, ty, 81, 236, 70, 40)) {
+      float cur = _timer_custom_sec[_timer_mode] - step;
+      if (cur < min_s) cur = min_s;
+      _timer_custom_sec[_timer_mode] = cur;
+      _timer_flash_btn = 4;
+      changed = true;
+    } else if (hitRect(tx, ty, 159, 236, 70, 40)) {
+      float cur = _timer_custom_sec[_timer_mode] + step;
+      if (cur > 3600.0f) cur = 3600.0f;
+      _timer_custom_sec[_timer_mode] = cur;
+      _timer_flash_btn = 5;
+      changed = true;
+    } else if (hitRect(tx, ty, 237, 236, 70, 40)) {
+      _timer_custom_sec[_timer_mode] = p3_s;
+      _timer_flash_btn = 6;
+      changed = true;
+    } else if (hitRect(tx, ty, 315, 236, 70, 40)) {
+      _timer_custom_sec[_timer_mode] = p4_s;
+      _timer_flash_btn = 7;
+      changed = true;
+    }
+
+    if (changed) {
+      _timer_sec = _timer_custom_sec[_timer_mode];
+      _timer_flash_until_ms = now_ms + 150;
+      saveTimerNvs(_timer_mode, _timer_custom_sec[_timer_mode]);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+    }
+  }
+}
+
+void AppUI::updateMedia(float dt_sec, uint32_t now_ms, const TouchState &touch, bool just_released,
+                        bool tap_event, int16_t tx, int16_t ty) {
+  _media_anim_t += dt_sec;
+  if (_media_anim_t > 3600.0f) _media_anim_t -= 3600.0f;
+
+  if (_media_flash_btn != 0 && (int32_t)(now_ms - _media_flash_until_ms) >= 0) {
+    _media_flash_btn = 0;
+  }
+
+  if (_media_vol_dragging) {
+    if (touch.pressed) {
+      float deg = computeDialAngleDeg(touch.x, touch.y);
+      float shifted = fmodf(deg + 150.0f, 360.0f);
+      if (shifted <= 315.0f) {
+        float norm = shifted / 300.0f;
+        if (norm > 1.0f) norm = 1.0f;
+        uint8_t pct = (uint8_t)(int)(norm * 100.0f + 0.5f);
+        if (pct != _media_vol_pct) {
+          _media_vol_pct = pct;
+          ble_set_phone_volume(pct);
+        }
+      }
+    }
+    if (just_released) {
+      _media_vol_dragging = false;
+      ble_set_phone_volume(_media_vol_pct);
+      requestFullRedraw();
+    }
+    return;
+  }
+
+  if (!tap_event) return;
+
+  if (hitRect(tx, ty, 92, 246, 72, 72)) {
+    ble_send_music_cmd(BleMusicCmd::PREV);
+    _media_flash_btn = 1;
+    _media_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+  } else if (hitRect(tx, ty, 191, 240, 84, 84)) {
+    BleMusic m = {};
+    if (ble_get_music(m)) {
+      ble_send_music_cmd(m.playing ? BleMusicCmd::PAUSE : BleMusicCmd::PLAY);
+    } else {
+      ble_send_music_cmd(BleMusicCmd::TOGGLE);
+    }
+    _media_flash_btn = 2;
+    _media_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+  } else if (hitRect(tx, ty, 302, 246, 72, 72)) {
+    ble_send_music_cmd(BleMusicCmd::NEXT);
+    _media_flash_btn = 3;
+    _media_flash_until_ms = now_ms + 160;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+  } else if (hitRect(tx, ty, 150, 328, 166, 46)) {
+    ble_send_music_cmd(BleMusicCmd::VOL_MUTE);
+    _media_flash_btn = 4;
+    _media_flash_until_ms = now_ms + 180;
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+  }
+}
+
+void AppUI::updateClock(bool tap_event, int16_t tap_x, int16_t tap_y) {
+  if (!tap_event) return;
+  if (hitRect(tap_x, tap_y, 70, 250, 326, 84)) {
+    _clock_metric_page = (uint8_t)((_clock_metric_page + 1) % 2);
+    audio_play(SoundId::CLICK);
+    requestFullRedraw();
+    return;
+  }
+  if (hitRect(tap_x, tap_y, 90, 334, 286, 36)) {
+    if (_timer_running) {
+      audio_play(SoundId::CLICK);
+      setScreen(ScreenId::TIMER);
+    } else {
+      BleMusic m = {};
+      if (ble_get_music(m) && m.playing) {
+        audio_play(SoundId::CLICK);
+        setScreen(ScreenId::MEDIA);
+      }
+    }
+  }
+}
+
+void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_released,
+                           bool tap_event, int16_t tap_x, int16_t tap_y) {
+  if (just_released) {
+    _dial_dragging = false;
+  }
+
+  if (tap_event) {
+    // Top-left: ЗВУК (83, 174, 144, 60)
+    if (hitRect(tap_x, tap_y, 83, 174, 144, 60)) {
+      uint8_t next = (uint8_t)((audio_get_volume_level() + 1) % 4);
+      audio_set_volume_level(next);
+      if (next > 0) {
+        audio_play(SoundId::CLICK);
+      }
+      requestFullRedraw();
+      return;
+    }
+    // Top-right: СОН ЭКРАНА (239, 174, 144, 60)
+    if (hitRect(tap_x, tap_y, 239, 174, 144, 60)) {
+      _sleep_idx = (uint8_t)((_sleep_idx + 1) % 5);
+      bsp_nvs_set_u8("sleep_idx", _sleep_idx);
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+    // Bottom-left: BT / УВЕДОМЛ (83, 246, 144, 60)
+    if (hitRect(tap_x, tap_y, 83, 246, 144, 60)) {
+      if (ble_get_history_count() > 0) {
+        ble_show_notification_popup(now_ms, 0);
+        requestFullRedraw();
+      } else if (!ble_is_connected()) {
+        ble_restart_advertising();
+        audio_play(SoundId::CLICK);
+      }
+      return;
+    }
+    // Bottom-right: НАЙТИ ТЕЛ (239, 246, 144, 60)
+    if (hitRect(tap_x, tap_y, 239, 246, 144, 60)) {
+      ble_toggle_find_phone();
+      audio_play(SoundId::CLICK);
+      requestFullRedraw();
+      return;
+    }
+  }
+
+  if (!touch.pressed || _swipe_consumed || !_dial_dragging) return;
+
+  float deg = computeDialAngleDeg(touch.x, touch.y);
+  float shifted = fmodf(deg + 150.0f, 360.0f);
+  if (shifted <= 315.0f) {
+    float norm = shifted / 300.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    uint8_t pct = (uint8_t)(10 + (int)(norm * 90.0f + 0.5f));
+    bsp_set_brightness(pct);
+  }
+}
+
+DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
+  uint8_t ch = 0, cm = 0, cs = 0;
+  bsp_time_get(ch, cm, cs);
+  int cur_min = (int)ch * 60 + (int)cm;
+  uint8_t pct = bsp_batt_get_percent();
+  PowerState pstate = bsp_batt_get_power_state();
+  bool ble_conn = ble_is_connected();
+  bool ble_sub = ble_is_chronos_ready();
+  uint32_t bg_timer_s = _timer_running ? (((uint32_t)(_timer_sec + 0.5f)) | 0x80000000u) : 0u;
+
+  if (cur_min != _last_status_min || pct != _last_status_pct || pstate != _last_status_pstate ||
+      ble_conn != _last_ble_connected || ble_sub != _last_ble_subscribed ||
+      bg_timer_s != _last_bg_timer_s) {
+    _last_status_min = cur_min;
+    _last_status_pct = pct;
+    _last_status_pstate = pstate;
+    _last_ble_connected = ble_conn;
+    _last_ble_subscribed = ble_sub;
+    _last_bg_timer_s = bg_timer_s;
+    requestFullRedraw();
+  }
+
+  if (_power_mode == DisplayPowerMode::PANEL_OFF) {
+    return { 0, 0 };
+  }
+
+  if (_power_mode == DisplayPowerMode::AOD_DIM) {
+    if (_full_redraw_frames > 0) {
+      renderAod(canvas);
+      _full_redraw_frames--;
+      return { 0, LCD_HEIGHT };
+    }
+    return { 0, 0 };
+  }
+
+  bool call_active = ble_is_call_active();
+  if (call_active != _last_call_active || _weather_popup != _last_weather_popup) {
+    _last_call_active = call_active;
+    _last_weather_popup = _weather_popup;
+    requestFullRedraw();
+  }
+
+  if (call_active) {
+    renderIncomingCall(canvas, now_ms);
+    if (_full_redraw_frames > 0) _full_redraw_frames--;
+    return { 0, LCD_HEIGHT };
+  }
+
+  if (_weather_popup) {
+    if (_full_redraw_frames > 0) {
+      renderWeatherPopup(canvas);
+      _full_redraw_frames--;
+      return { 0, LCD_HEIGHT };
+    }
+    return { 0, 0 };
+  }
+
+  BleNav nv = {};
+  bool nav_active = ble_get_nav(nv) && !_nav_dismissed;
+  if (nav_active != _last_nav_overlay) {
+    _last_nav_overlay = nav_active;
+    requestFullRedraw();
+  }
+  if (nav_active) {
+    if (_full_redraw_frames > 0) {
+      renderNavOverlay(canvas);
+      _full_redraw_frames--;
+      return { 0, LCD_HEIGHT };
+    }
+    return { 0, 0 };
+  }
+
+  bool popup_active = ble_has_active_popup(now_ms);
+  uint8_t popup_idx = ble_get_popup_index();
+  if (popup_active != _last_popup_active || (popup_active && popup_idx != _last_popup_idx)) {
+    _last_popup_active = popup_active;
+    _last_popup_idx = popup_idx;
+    requestFullRedraw();
+  }
+
+  if (popup_active) {
+    switch (_screen) {
+      case ScreenId::EYES:
+        renderEyes(canvas, true, now_ms);
+        renderTopStatus(canvas);
+        break;
+      case ScreenId::TIMER:
+        renderTimer(canvas, now_ms);
+        renderTopStatus(canvas);
+        break;
+      case ScreenId::MEDIA:
+        renderMedia(canvas, now_ms);
+        renderTopStatus(canvas);
+        break;
+      case ScreenId::CLOCK:
+        renderClock(canvas, true);
+        break;
+      case ScreenId::SETTINGS:
+        renderSettings(canvas);
+        break;
+      default:
+        canvas.clear(0);
+        break;
+    }
+    renderNotificationPopup(canvas);
+    renderBottomNav(canvas);
+    if (_full_redraw_frames > 0) _full_redraw_frames--;
+    return { 0, LCD_HEIGHT };
+  }
+
+  switch (_screen) {
+    case ScreenId::EYES: {
+      uint32_t wver = ble_get_weather_version();
+      if (wver != _last_eyes_weather_ver) {
+        _last_eyes_weather_ver = wver;
+        requestFullRedraw();
+      }
+      if (_full_redraw_frames > 0) {
+        renderEyes(canvas, true, now_ms);
+        renderTopStatus(canvas);
+        renderBottomNav(canvas);
+        _full_redraw_frames--;
+        _eyes_settle_frames = 0;
+        return { 0, LCD_HEIGHT };
+      }
+      if (eyesAnimating()) {
+        _eyes_settle_frames = 2;
+        renderEyes(canvas, false, now_ms);
+        return { 128, 312 };
+      }
+      if (_eyes_settle_frames > 0) {
+        _eyes_settle_frames--;
+        renderEyes(canvas, false, now_ms);
+        return { 128, 312 };
+      }
+      return { 0, 0 };
+    }
+    case ScreenId::TIMER: {
+      uint32_t disp_tick = (_timer_mode == 2 && _timer_running)
+                         ? (uint32_t)(_timer_sec * 10.0f)
+                         : (uint32_t)(_timer_sec + 0.5f);
+      bool colon = !_timer_running || (((uint32_t)(_timer_sec * 2.0f) % 2) == 0);
+      int alarm_phase = _timer_alarm_active ? (int)((now_ms / 250u) % 2u) : -1;
+      if (disp_tick != _last_timer_sec_i || colon != _last_timer_colon ||
+          _timer_mode != _last_timer_mode || _timer_running != _last_timer_running ||
+          alarm_phase != _last_timer_alarm || _timer_flash_btn != _last_timer_flash ||
+          _timer_lap_count != _last_timer_lap_cnt || _timer_pomo_count != _last_timer_pomo ||
+          _timer_ring_dragging != _last_timer_dragging || _last_touch.pressed != _last_timer_pressed ||
+          (_last_touch.pressed && (_last_touch.x != _last_timer_tx || _last_touch.y != _last_timer_ty))) {
+        _last_timer_sec_i = disp_tick;
+        _last_timer_colon = colon;
+        _last_timer_mode = _timer_mode;
+        _last_timer_running = _timer_running;
+        _last_timer_alarm = alarm_phase;
+        _last_timer_flash = _timer_flash_btn;
+        _last_timer_lap_cnt = _timer_lap_count;
+        _last_timer_pomo = _timer_pomo_count;
+        _last_timer_dragging = _timer_ring_dragging;
+        _last_timer_pressed = _last_touch.pressed;
+        _last_timer_tx = _last_touch.x;
+        _last_timer_ty = _last_touch.y;
+        requestSingleRedraw();
+      }
+      if (_full_redraw_frames > 0) {
+        renderTimer(canvas, now_ms);
+        renderTopStatus(canvas);
+        renderTouchCursor(canvas);
+        renderBottomNav(canvas);
+        _full_redraw_frames--;
+        return { 0, LCD_HEIGHT };
+      }
+      return { 0, 0 };
+    }
+    case ScreenId::MEDIA: {
+      uint32_t mver = ble_get_music_version();
+      uint32_t wver = ble_get_weather_version();
+      if (mver != _last_media_music_ver) {
+        _media_anim_t = 0.0f;
+      }
+      BleMusic m = {};
+      bool has_m = ble_get_music(m);
+      bool animated = has_m && (m.playing ||
+                                canvas.measureTextWidth(m.title, 2) > 282 ||
+                                canvas.measureTextWidth(m.artist, 2) > 282);
+      if (mver != _last_media_music_ver || wver != _last_media_weather_ver ||
+          _media_vol_pct != _last_media_vol || _media_flash_btn != _last_media_flash ||
+          _media_vol_dragging || _last_touch.pressed != _last_media_pressed ||
+          (_last_touch.pressed && (_last_touch.x != _last_media_tx || _last_touch.y != _last_media_ty))) {
+        _last_media_music_ver = mver;
+        _last_media_weather_ver = wver;
+        _last_media_vol = _media_vol_pct;
+        _last_media_flash = _media_flash_btn;
+        _last_media_pressed = _last_touch.pressed;
+        _last_media_tx = _last_touch.x;
+        _last_media_ty = _last_touch.y;
+        requestFullRedraw();
+      }
+      if (_full_redraw_frames > 0) {
+        renderMedia(canvas, now_ms);
+        renderTopStatus(canvas);
+        renderTouchCursor(canvas);
+        renderBottomNav(canvas);
+        _full_redraw_frames--;
+        return { 0, LCD_HEIGHT };
+      }
+      if (animated) {
+        renderMediaCard(canvas, now_ms);
+        return { 130, 234 };
+      }
+      return { 0, 0 };
+    }
+    case ScreenId::CLOCK: {
+      uint16_t mv = bsp_batt_get_mv();
+      uint8_t p_pct = 0;
+      bool p_chg = false;
+      ble_get_phone_battery(p_pct, p_chg);
+      uint32_t wver = ble_get_weather_version();
+      uint32_t mver = ble_get_music_version();
+      bool full_changed = (pct != _last_clock_pct || mv != _last_clock_mv ||
+                           pstate != _last_clock_pstate || _clock_metric_page != _last_clock_metric_page ||
+                           p_pct != _last_phone_bat_pct || p_chg != _last_phone_bat_chg ||
+                           wver != _last_clock_weather_ver || mver != _last_clock_music_ver ||
+                           _last_touch.pressed != _last_clock_pressed ||
+                           (_last_touch.pressed && (_last_touch.x != _last_clock_tx || _last_touch.y != _last_clock_ty)));
+      bool sec_changed = ((int)cs != _last_clock_sec);
+      if (full_changed) {
+        _last_clock_pct = pct;
+        _last_clock_mv = mv;
+        _last_clock_pstate = pstate;
+        _last_clock_metric_page = _clock_metric_page;
+        _last_phone_bat_pct = p_pct;
+        _last_phone_bat_chg = p_chg;
+        _last_clock_weather_ver = wver;
+        _last_clock_music_ver = mver;
+        _last_clock_pressed = _last_touch.pressed;
+        _last_clock_tx = _last_touch.x;
+        _last_clock_ty = _last_touch.y;
+        requestFullRedraw();
+      }
+      if (_full_redraw_frames > 0) {
+        _last_clock_sec = (int)cs;
+        renderClock(canvas, true);
+        renderTouchCursor(canvas);
+        renderBottomNav(canvas);
+        _full_redraw_frames--;
+        return { 0, LCD_HEIGHT };
+      }
+      if (sec_changed) {
+        _last_clock_sec = (int)cs;
+        renderClock(canvas, false);
+        return { 116, 214 };
+      }
+      return { 0, 0 };
+    }
+    case ScreenId::SETTINGS: {
+      uint8_t br = bsp_get_brightness();
+      uint8_t vol = audio_get_volume_level();
+      bool find_ph = ble_is_find_phone_active();
+      uint8_t hcnt = ble_get_history_count();
+      if (br != _last_sys_br || vol != _last_sys_vol ||
+          _sleep_idx != _last_sys_sleep_idx || find_ph != _last_sys_find_phone ||
+          hcnt != _last_sys_hcnt || _last_touch.pressed != _last_sys_pressed ||
+          (_last_touch.pressed && (_last_touch.x != _last_sys_tx || _last_touch.y != _last_sys_ty))) {
+        _last_sys_br = br;
+        _last_sys_vol = vol;
+        _last_sys_sleep_idx = _sleep_idx;
+        _last_sys_find_phone = find_ph;
+        _last_sys_hcnt = hcnt;
+        _last_sys_pressed = _last_touch.pressed;
+        _last_sys_tx = _last_touch.x;
+        _last_sys_ty = _last_touch.y;
+        requestSingleRedraw();
+      }
+      if (_full_redraw_frames > 0) {
+        renderSettings(canvas);
+        renderTouchCursor(canvas);
+        renderBottomNav(canvas);
+        _full_redraw_frames--;
+        return { 0, LCD_HEIGHT };
+      }
+      return { 0, 0 };
+    }
+    default:
+      canvas.clear(0);
+      renderBottomNav(canvas);
+      return { 0, LCD_HEIGHT };
+  }
+}
+
+void AppUI::renderTopClock(GfxCanvas &canvas, int16_t y) {
+  uint8_t hh = 0, mm = 0, ss = 0;
+  bsp_time_get(hh, mm, ss);
+  char clk[10];
+  snprintf(clk, sizeof(clk), "%02u:%02u", hh, mm);
+  canvas.drawTextCentered(233, y, clk, rgb565(240, 248, 255), 2);
+}
+
+void AppUI::renderTopStatus(GfxCanvas &canvas) {
+  bool show_bg_tmr = (_timer_running && _screen != ScreenId::TIMER);
+  uint16_t pill_bd = show_bg_tmr ? timerAccentColor(_timer_mode) : rgb565(55, 68, 88);
+  canvas.fillRoundRect(113, 50, 240, 42, 21, 0);
+  canvas.drawRoundRect(113, 50, 240, 42, 21, pill_bd);
+
+  uint8_t pct = bsp_batt_get_percent();
+  PowerState pstate = bsp_batt_get_power_state();
+  bool chg = (pstate == PowerState::CHARGING);
+  bool usb = (pstate == PowerState::USB_ONLY);
+
+  canvas.drawBatteryIcon(128, 61, 36, 20, pct, chg, usb);
+
+  char bat_txt[16];
+  uint16_t bat_col = formatBatteryBadge(bat_txt, sizeof(bat_txt), pct, pstate);
+  canvas.drawText(170, 64, bat_txt, bat_col, 2);
+
+  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(60, 160, 255)
+                  : ble_is_connected()     ? rgb565(255, 185, 40)
+                                           : rgb565(70, 80, 96);
+  canvas.fillCircle(254, 71, 5, bt_dot);
+
+  if (show_bg_tmr) {
+    uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
+    char tstr[10];
+    snprintf(tstr, sizeof(tstr), "%02u:%02u", (unsigned)(ts / 60), (unsigned)(ts % 60));
+    canvas.fillCircle(269, 71, 3, pill_bd);
+    canvas.drawText(280, 64, tstr, pill_bd, 2);
+  } else {
+    uint8_t hh = 0, mm = 0, ss = 0;
+    bsp_time_get(hh, mm, ss);
+    char clk[10];
+    snprintf(clk, sizeof(clk), "%02u:%02u", hh, mm);
+    canvas.drawText(280, 64, clk, rgb565(245, 250, 255), 2);
+  }
+}
+
+void AppUI::renderAod(GfxCanvas &canvas) {
+  canvas.clear(0);
+  uint8_t hh = 0, mm = 0, ss = 0;
+  bsp_time_get(hh, mm, ss);
+  int cur_min = (int)hh * 60 + (int)mm;
+  int16_t ox = (int16_t)(((cur_min % 5) - 2) * 4);
+  int16_t oy = (int16_t)((((cur_min / 5) % 5) - 2) * 4);
+
+  char dline[24];
+  if (formatDateRu(dline, sizeof(dline))) {
+    canvas.drawTextCentered(233 + ox, 134 + oy, dline, rgb565(80, 96, 118), 2);
+  }
+
+  canvas.drawBigTime(233 + ox, 206 + oy, hh, mm, rgb565(120, 145, 175), true);
+
+  char bat_txt[16];
+  formatBatteryBadge(bat_txt, sizeof(bat_txt), bsp_batt_get_percent(), bsp_batt_get_power_state());
+  canvas.drawTextCentered(223 + ox, 282 + oy, bat_txt, rgb565(90, 108, 130), 2);
+
+  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(45, 120, 195)
+                  : ble_is_connected()     ? rgb565(165, 120, 30)
+                                           : rgb565(50, 58, 70);
+  canvas.fillCircle(272 + ox, 289 + oy, 4, bt_dot);
+  canvas.drawTextCentered(233 + ox, 336 + oy, "ТАП - ПРОБУДИТЬ", rgb565(55, 65, 80), 1);
+}
+
+void AppUI::renderClock(GfxCanvas &canvas, bool full_frame) {
+  uint16_t accent = moodColor(_mood);
+  uint8_t hh = 0, mm = 0, ss = 0;
+  bsp_time_get(hh, mm, ss);
+
+  if (!full_frame) {
+    canvas.fillRect(92, 116, 286, 98, 0);
+    canvas.drawBigTime(218, 164, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
+    char sec_str[8];
+    snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
+    canvas.drawText(348, 184, sec_str, accent, 2);
+    return;
+  }
+
+  canvas.clear(0);
+  canvas.drawRing(233, 233, 231, 226, blend565(0, accent, 150));
+
+  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(60, 160, 255)
+                  : ble_is_connected()     ? rgb565(255, 185, 40)
+                                           : rgb565(70, 80, 96);
+  canvas.fillCircle(233, 52, 5, bt_dot);
+
+  char dline[24];
+  if (formatDateRu(dline, sizeof(dline))) {
+    canvas.drawTextCentered(233, 72, dline, rgb565(155, 175, 200), 2);
+  } else {
+    canvas.drawTextCentered(233, 72, "ЧАСЫ", rgb565(155, 175, 200), 2);
+  }
+
+  canvas.drawBigTime(218, 164, hh, mm, rgb565(245, 250, 255), (ss % 2) == 0);
+  char sec_str[8];
+  snprintf(sec_str, sizeof(sec_str), "%02u", (unsigned)ss);
+  canvas.drawText(348, 184, sec_str, accent, 2);
+
+  BleWeather w = {};
+  if (ble_get_weather(w)) {
+    char wline[64];
+    const char *cond = weatherCondLabel(w.icon);
+    if (w.city[0] && cond[0]) {
+      snprintf(wline, sizeof(wline), "%s %+d°C %s", w.city, (int)w.temp_c, cond);
+    } else {
+      snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
+    }
+    canvas.drawTextCentered(233, 230, wline, rgb565(120, 225, 255), 2);
+  } else if (!ble_is_chronos_ready()) {
+    canvas.drawTextCentered(233, 234, "ПОДКЛЮЧИ CHRONOS", rgb565(115, 130, 148), 1);
+  }
+
+  uint16_t mv = bsp_batt_get_mv();
+  uint8_t pct = bsp_batt_get_percent();
+  PowerState pstate = bsp_batt_get_power_state();
+  bool chg = (pstate == PowerState::CHARGING);
+  bool usb = (pstate == PowerState::USB_ONLY);
+
+  char bat_txt[16];
+  uint16_t state_col = formatBatteryBadge(bat_txt, sizeof(bat_txt), pct, pstate);
+  uint32_t up_min = millis() / 60000UL;
+  uint32_t up_h = up_min / 60UL;
+  uint32_t up_m = up_min % 60UL;
+  int8_t temp_c = bsp_chip_temp_c();
+  uint8_t pph = bsp_batt_get_drain_pph();
+
+  uint16_t card_bd = (_clock_metric_page == 0)
+                   ? blend565(0, state_col, 130)
+                   : blend565(0, rgb565(65, 165, 235), 140);
+  canvas.fillRoundRect(70, 254, 326, 78, 16, 0);
+  canvas.drawRoundRect(70, 254, 326, 78, 16, card_bd);
+
+  char line[56];
+  if (_clock_metric_page == 0) {
+    canvas.drawBatteryIcon(86, 262, 36, 18, pct, chg, usb);
+    if (usb) {
+      snprintf(line, sizeof(line), "СЕТЬ");
+    } else {
+      snprintf(line, sizeof(line), "%u%% %.2fВ", (unsigned)pct, mv / 1000.0f);
+    }
+    canvas.drawText(128, 264, line, state_col, 2);
+
+    uint16_t est = bsp_batt_est_minutes();
+    uint16_t est_col = rgb565(120, 235, 255);
+    if (usb) {
+      snprintf(line, sizeof(line), "USB");
+    } else if (chg) {
+      snprintf(line, sizeof(line), "ЗАРЯДКА");
+      est_col = rgb565(80, 250, 140);
+    } else if (est >= 60) {
+      snprintf(line, sizeof(line), "ОСТ %uЧ%02uМ", (unsigned)(est / 60u), (unsigned)(est % 60u));
+    } else if (est > 0) {
+      snprintf(line, sizeof(line), "ОСТ %u МИН", (unsigned)est);
+      if (est < 45) est_col = rgb565(255, 100, 110);
+    } else {
+      snprintf(line, sizeof(line), "РАЗРЯЖЕН");
+      est_col = rgb565(255, 100, 110);
+    }
+    canvas.drawText(258, 264, line, est_col, 2);
+
+    uint8_t p_pct = 0;
+    bool p_chg = false;
+    if (ble_get_phone_battery(p_pct, p_chg)) {
+      snprintf(line, sizeof(line), "ТЕЛ %u%%%s  |  %u%%/Ч", (unsigned)p_pct, p_chg ? "+" : "", (unsigned)pph);
+      canvas.drawTextCentered(233, 289, line, rgb565(175, 212, 238), 2);
+    } else if (chg) {
+      snprintf(line, sizeof(line), "ЗАРЯДКА  |  %u%%/Ч", (unsigned)pph);
+      canvas.drawTextCentered(233, 289, line, rgb565(155, 195, 175), 2);
+    } else {
+      snprintf(line, sizeof(line), "РАСХОД: %u%%/Ч", (unsigned)pph);
+      canvas.drawTextCentered(233, 289, line, rgb565(165, 190, 215), 2);
+    }
+
+    snprintf(line, sizeof(line), "АПТ %02luЧ%02luМ  |  %d°C  |  ТАП: МЕТРИКИ",
+             (unsigned long)up_h, (unsigned long)up_m, (int)temp_c);
+    canvas.drawTextCentered(233, 315, line, rgb565(115, 138, 162), 1);
+  } else {
+    snprintf(line, sizeof(line), "CPU %uМГЦ   %d°C", (unsigned)getCpuFrequencyMhz(), (int)temp_c);
+    uint16_t cpu_col = (temp_c >= 65) ? rgb565(255, 170, 60) : rgb565(115, 225, 255);
+    canvas.drawTextCentered(233, 263, line, cpu_col, 2);
+
+    snprintf(line, sizeof(line), "RAM %uКБ  PS %.1fМБ",
+             (unsigned)(ESP.getFreeHeap() / 1024u), (float)ESP.getFreePsram() / 1048576.0f);
+    canvas.drawTextCentered(233, 289, line, rgb565(120, 240, 175), 2);
+
+    snprintf(line, sizeof(line), "АПТ %02luЧ%02luМ  |  %u%%/Ч  |  ТАП: БАТАРЕЯ",
+             (unsigned long)up_h, (unsigned long)up_m, (unsigned)pph);
+    canvas.drawTextCentered(233, 315, line, rgb565(115, 138, 162), 1);
+  }
+
+  if (_timer_running) {
+    uint32_t ts = (uint32_t)(_timer_sec + 0.5f);
+    const char *tname = (_timer_mode == 0) ? "ФОКУС" : (_timer_mode == 1) ? "ОТДЫХ" : "СЕК";
+    snprintf(line, sizeof(line), "%s %02u:%02u", tname, (unsigned)(ts / 60), (unsigned)(ts % 60));
+    canvas.drawTextCentered(233, 344, line, timerAccentColor(_timer_mode), 2);
+  } else {
+    BleMusic m = {};
+    if (ble_get_music(m) && m.playing) {
+      const char *title = m.title[0] ? m.title : "МУЗЫКА";
+      if (canvas.measureTextWidth(title, 2) <= 270) {
+        canvas.drawTextCentered(233, 344, title, accent, 2);
+      } else {
+        canvas.drawTextClipped(98, 344, 98, 368, title, accent, 2);
+      }
+    }
+  }
+}
+
+void AppUI::renderIncomingCall(GfxCanvas &canvas, uint32_t now_ms) {
+  canvas.clear(0);
+  bool pulse = ((now_ms / 320) % 2) == 0;
+  uint16_t ring_col = pulse ? rgb565(75, 255, 140) : rgb565(20, 115, 65);
+  canvas.drawRing(233, 233, 231, 218, ring_col);
+
+  canvas.fillCircle(233, 126, 36, rgb565(24, 75, 48));
+  canvas.drawCircle(233, 126, 36, rgb565(80, 250, 145));
+  canvas.fillRoundRect(216, 114, 34, 24, 8, rgb565(110, 255, 165));
+
+  canvas.drawTextCentered(233, 184, "ВХОДЯЩИЙ ЗВОНОК", rgb565(100, 245, 160), 2);
+
+  char caller[48] = {};
+  ble_get_caller(caller, sizeof(caller));
+  const char *name = caller[0] ? caller : "ВЫЗОВ";
+  canvas.drawTextWrapped(64, 224, 338, 2, name, rgb565(250, 252, 255), 2);
+
+  canvas.fillRoundRect(138, 304, 190, 44, 16, rgb565(55, 28, 34));
+  canvas.drawRoundRect(138, 304, 190, 44, 16, rgb565(240, 85, 100));
+  canvas.drawTextCentered(233, 318, "СКРЫТЬ", rgb565(255, 175, 185), 2);
+}
+
+void AppUI::renderWeatherPopup(GfxCanvas &canvas) {
+  canvas.clear(0);
+  canvas.drawRing(233, 233, 231, 226, rgb565(0, 185, 235));
+
+  BleWeather w = {};
+  if (!ble_get_weather(w)) {
+    canvas.drawTextCentered(233, 220, "НЕТ ПОГОДЫ", rgb565(200, 215, 230), 2);
+    return;
+  }
+
+  canvas.drawTextCentered(233, 68, w.city[0] ? w.city : "ПОГОДА", rgb565(110, 225, 255), 2);
+
+  char line[56];
+  snprintf(line, sizeof(line), "%+d°C  %s", (int)w.temp_c, weatherCondLabel(w.icon));
+  canvas.drawTextCentered(233, 104, line, rgb565(245, 250, 255), 3);
+
+  snprintf(line, sizeof(line), "МИН %+d°   МАКС %+d°", (int)w.low_c, (int)w.high_c);
+  canvas.drawTextCentered(233, 146, line, rgb565(175, 200, 220), 2);
+
+  if (w.wind_kmh > 0 || w.humidity > 0 || w.pressure > 0) {
+    if (w.pressure > 0) {
+      snprintf(line, sizeof(line), "ВЛАЖ %u%%  ВЕТ %u  ДАВ %u",
+               (unsigned)w.humidity, (unsigned)w.wind_kmh, (unsigned)w.pressure);
+    } else {
+      snprintf(line, sizeof(line), "ВЛАЖНОСТЬ %u%%   ВЕТЕР %u",
+               (unsigned)w.humidity, (unsigned)w.wind_kmh);
+    }
+    canvas.drawTextCentered(233, 174, line, rgb565(120, 155, 180), 1);
+  }
+
+  int start_y = 204;
+  int shown = 0;
+  for (uint8_t i = 0; i < w.day_count && shown < 4; ++i) {
+    const BleWeatherDay &d = w.days[i];
+    int16_t y = (int16_t)(start_y + shown * 38);
+    canvas.fillRoundRect(74, y, 318, 32, 10, rgb565(18, 24, 34));
+    canvas.drawRoundRect(74, y, 318, 32, 10, rgb565(42, 56, 76));
+    snprintf(line, sizeof(line), "%s: %+d..%+d°C  %s",
+             (i == 0) ? "СЕГ" : dowShortRu(d.dow),
+             (int)d.low_c, (int)d.high_c, weatherCondLabel(d.icon));
+    canvas.drawTextCentered(233, y + 9, line, rgb565(225, 238, 250), 2);
+    shown++;
+  }
+
+  canvas.drawTextCentered(233, 382, "ТАП - ЗАКРЫТЬ", rgb565(125, 145, 168), 1);
+}
+
+void AppUI::renderNavOverlay(GfxCanvas &canvas) {
+  canvas.clear(0);
+  canvas.drawRing(233, 233, 231, 222, rgb565(65, 235, 150));
+
+  BleNav nv = {};
+  ble_get_nav(nv);
+
+  canvas.drawTextCentered(233, 74, "НАВИГАЦИЯ", rgb565(80, 245, 165), 2);
+  if (nv.distance[0]) {
+    canvas.drawTextCentered(233, 108, nv.distance, rgb565(245, 252, 255), 3);
+  }
+  if (nv.title[0]) {
+    canvas.drawTextCentered(233, 150, nv.title, rgb565(255, 215, 100), 2);
+  }
+
+  canvas.fillRoundRect(68, 184, 330, 114, 18, rgb565(16, 24, 34));
+  canvas.drawRoundRect(68, 184, 330, 114, 18, rgb565(60, 195, 130));
+  if (nv.directions[0]) {
+    canvas.drawTextWrapped(86, 200, 294, 4, nv.directions, rgb565(235, 245, 255), 2);
+  }
+
+  if (nv.eta[0]) {
+    canvas.drawTextCentered(233, 320, nv.eta, rgb565(120, 220, 255), 2);
+  }
+  canvas.drawTextCentered(233, 368, "ТАП - СКРЫТЬ", rgb565(120, 135, 155), 1);
+}
+
+void AppUI::renderNotificationPopup(GfxCanvas &canvas) {
+  uint8_t hcnt = ble_get_history_count();
+  uint8_t idx = ble_get_popup_index();
+  if (hcnt == 0) return;
+  if (idx >= hcnt) idx = hcnt - 1;
+
+  BleNotification n = {};
+  if (!ble_get_notification(idx, n)) return;
+
+  canvas.fillRoundRect(64, 108, 338, 246, 24, rgb565(14, 18, 26));
+  canvas.drawRoundRect(64, 108, 338, 246, 24, rgb565(0, 215, 255));
+  canvas.drawRoundRect(65, 109, 336, 244, 23, rgb565(0, 150, 195));
+
+  canvas.fillRoundRect(92, 122, 282, 32, 12, rgb565(0, 130, 180));
+  const char *app_name = n.app[0] ? n.app : "УВЕДОМЛЕНИЕ";
+  canvas.drawTextWrapped(102, 131, (hcnt > 1) ? 214 : 262, 1, app_name, rgb565(255, 255, 255), 2);
+
+  if (hcnt > 1) {
+    char pg[12];
+    snprintf(pg, sizeof(pg), "%u/%u", (unsigned)(idx + 1), (unsigned)hcnt);
+    canvas.drawText(328, 131, pg, rgb565(215, 245, 255), 2);
+  }
+
+  if (n.title[0]) {
+    canvas.drawTextWrapped(84, 166, 298, 1, n.title, rgb565(255, 220, 110), 2);
+  }
+
+  const char *body = n.message[0] ? n.message : "...";
+  canvas.drawTextWrapped(84, n.title[0] ? 196 : 172, 298, 4, body, rgb565(235, 245, 255), 2);
+
+  if (hcnt > 1) {
+    uint16_t prev_col = (idx > 0) ? rgb565(210, 235, 255) : rgb565(65, 78, 95);
+    uint16_t next_col = (idx + 1 < hcnt) ? rgb565(210, 235, 255) : rgb565(65, 78, 95);
+    canvas.fillRoundRect(78, 310, 56, 34, 10, rgb565(24, 32, 46));
+    canvas.drawRoundRect(78, 310, 56, 34, 10, prev_col);
+    canvas.drawTextCentered(106, 320, "<", prev_col, 2);
+
+    canvas.fillRoundRect(332, 310, 56, 34, 10, rgb565(24, 32, 46));
+    canvas.drawRoundRect(332, 310, 56, 34, 10, next_col);
+    canvas.drawTextCentered(360, 320, ">", next_col, 2);
+
+    canvas.drawTextCentered(233, 323, "ЗАКРЫТЬ", rgb565(140, 160, 180), 1);
+  } else {
+    canvas.drawTextCentered(233, 326, "ТАП - ЗАКРЫТЬ", rgb565(130, 148, 170), 1);
+  }
+}
+
+void AppUI::renderTouchCursor(GfxCanvas &canvas) {
+  if (!_last_touch.pressed) return;
+  canvas.drawCircle(_last_touch.x, _last_touch.y, 14, rgb565(255, 255, 255));
+  canvas.drawCircle(_last_touch.x, _last_touch.y, 16, rgb565(0, 225, 255));
+}
+
+void AppUI::renderEyes(GfxCanvas &canvas, bool full_frame, uint32_t now_ms) {
+  uint16_t accent = moodColor(_mood);
+  uint16_t dim_ring = blend565(0, accent, 80);
+
+  if (full_frame) {
+    canvas.clear(0);
+    canvas.drawRing(233, 233, 231, 226, accent);
+    canvas.drawRing(233, 233, 222, 220, dim_ring);
+    canvas.drawTextCentered(233, 104, moodLabel(_mood), accent, 2);
+
+    BleWeather w = {};
+    if (ble_get_weather(w)) {
+      char wline[56];
+      const char *cond = weatherCondLabel(w.icon);
+      if (w.city[0] && cond[0]) {
+        snprintf(wline, sizeof(wline), "%s %+d°C %s", w.city, (int)w.temp_c, cond);
+      } else {
+        snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
+      }
+      canvas.drawTextCentered(233, 342, wline, rgb565(130, 200, 225), 1);
+    } else {
+      canvas.drawTextCentered(233, 344, "ТАП ПО ГЛАЗАМ | СВАЙП", rgb565(120, 130, 145), 1);
+    }
+  } else {
+    canvas.fillRect(88, 128, 290, 184, 0);
+  }
+
+  // Living reactions: sleepy below 20% battery, rhythmic bounce during music, weather ambiance
+  uint8_t pct = bsp_batt_get_percent();
+  PowerState ps = bsp_batt_get_power_state();
+  bool low_bat_sleepy = (ps == PowerState::BATTERY && pct < 20);
+
+  BleMusic m = {};
+  float music_beat = (ble_get_music(m) && m.playing)
+                   ? (sinf((float)now_ms * 0.011f) + 1.0f) * 0.06f
+                   : 0.0f;
+
+  BleWeather w = {};
+  if (ble_get_weather(w) && (w.icon == 2 || w.icon == 3 || w.icon == 5)) {
+    bool snow = (w.icon == 2);
+    uint16_t pcol = snow ? rgb565(200, 230, 255) : rgb565(65, 165, 255);
+    uint32_t t_step = now_ms / (snow ? 45u : 22u);
+    for (int i = 0; i < 6; ++i) {
+      int16_t px = (int16_t)(98 + ((i * 53) % 270));
+      int16_t py = (int16_t)(132 + ((t_step + (uint32_t)i * 31u) % 166u));
+      if (snow) {
+        canvas.fillCircle(px, py, 2, pcol);
+      } else {
+        canvas.fillRect(px, py, 2, 7, pcol);
+      }
+    }
+  }
+
+  float open_scale = 1.0f - _blink_amt;
+  if (_mood == 4 || low_bat_sleepy) open_scale *= 0.48f;
+  float bounce_w = 1.0f + _bounce_amt * 0.14f + music_beat * 0.5f;
+  float bounce_h = 1.0f - _bounce_amt * 0.18f - music_beat * 0.5f;
+
+  int16_t base_w = (int16_t)(88 * bounce_w);
+  int16_t base_h = (int16_t)(114 * open_scale * bounce_h);
+  if (base_h < 8) base_h = 8;
+
+  int16_t left_cx = 160 + (int16_t)(_gaze_x * 0.45f);
+  int16_t right_cx = 306 + (int16_t)(_gaze_x * 0.45f);
+  int16_t eye_cy = 208 + (int16_t)(_gaze_y * 0.45f);
+
+  int16_t left_h = (_mood == 1) ? (int16_t)(base_h * 1.12f) : base_h;
+  int16_t right_h = (_mood == 1) ? (int16_t)(base_h * 0.85f) : base_h;
+
+  uint16_t glow_col = blend565(0, accent, 65);
+  canvas.fillRoundRect(left_cx - base_w / 2 - 5, eye_cy - left_h / 2 - 5, base_w + 10, left_h + 10, 32, glow_col);
+  canvas.fillRoundRect(right_cx - base_w / 2 - 5, eye_cy - right_h / 2 - 5, base_w + 10, right_h + 10, 32, glow_col);
+
+  canvas.fillRoundRect(left_cx - base_w / 2, eye_cy - left_h / 2, base_w, left_h, 28, accent);
+  canvas.fillRoundRect(right_cx - base_w / 2, eye_cy - right_h / 2, base_w, right_h, 28, accent);
+
+  if (base_h > 30) {
+    int16_t px_off = (int16_t)(_gaze_x * 0.65f);
+    int16_t py_off = (int16_t)(_gaze_y * 0.65f);
+    uint16_t pupil_col = rgb565(12, 16, 26);
+    uint16_t shine_col = rgb565(255, 255, 255);
+
+    if (_mood == 2) {
+      canvas.fillRect(left_cx + base_w / 2 - 4, eye_cy - 10, (right_cx - left_cx) - base_w + 8, 16, accent);
+      canvas.fillRoundRect(left_cx - 26, eye_cy - 16, 52, 22, 8, pupil_col);
+      canvas.fillRoundRect(right_cx - 26, eye_cy - 16, 52, 22, 8, pupil_col);
+    } else {
+      canvas.fillCircle(left_cx + px_off, eye_cy + py_off, 18, pupil_col);
+      canvas.fillCircle(right_cx + px_off, eye_cy + py_off, 18, pupil_col);
+      canvas.fillCircle(left_cx + px_off - 7, eye_cy + py_off - 7, 6, shine_col);
+      canvas.fillCircle(right_cx + px_off - 7, eye_cy + py_off - 7, 6, shine_col);
+    }
+  }
+
+  if (_mood == 3) {
+    canvas.drawArc(233, 272, 28, 22, 120.0f, 240.0f, accent);
+  } else {
+    canvas.fillRoundRect(210, 294, 46, 6, 3, dim_ring);
+  }
+}
+
+void AppUI::renderTimer(GfxCanvas &canvas, uint32_t now_ms) {
+  canvas.clear(0);
+
+  uint16_t accent = timerAccentColor(_timer_mode);
+  bool alarm_pulse = _timer_alarm_active && (((now_ms / 250u) % 2u) == 0);
+  if (_timer_alarm_active) {
+    accent = alarm_pulse ? rgb565(255, 70, 90) : rgb565(185, 45, 65);
+  }
+
+  // 300-deg open-bottom ring (210 -> 150 via top, r = 215..227, safely outside top pill)
+  uint16_t track_col = rgb565(24, 30, 42);
+  canvas.drawArc(233, 233, 227, 215, 210.0f, 360.0f, track_col);
+  canvas.drawArc(233, 233, 227, 215, 0.0f, 150.0f, track_col);
+
+  float frac = 0.0f;
+  if (_timer_alarm_active) {
+    frac = alarm_pulse ? 1.0f : 0.0f;
+  } else if (_timer_ring_dragging && _timer_mode < 2) {
+    frac = (_timer_sec - 60.0f) / 3540.0f;
+  } else if (_timer_mode < 2) {
+    float max_s = (_timer_custom_sec[_timer_mode] > 1.0f) ? _timer_custom_sec[_timer_mode] : 60.0f;
+    if (_timer_sec > max_s) max_s = _timer_sec;
+    frac = _timer_sec / max_s;
+  } else {
+    frac = fmodf(_timer_sec, 60.0f) / 60.0f;
+  }
+  if (frac < 0.0f) frac = 0.0f;
+  if (frac > 1.0f) frac = 1.0f;
+
+  float sweep = frac * 300.0f;
+  if (sweep > 1.0f) {
+    if (sweep <= 150.0f) {
+      canvas.drawArc(233, 233, 227, 215, 210.0f, 210.0f + sweep, accent);
+    } else {
+      canvas.drawArc(233, 233, 227, 215, 210.0f, 360.0f, accent);
+      canvas.drawArc(233, 233, 227, 215, 0.0f, sweep - 150.0f, accent);
+    }
+  }
+
+  if (!_timer_alarm_active && (_timer_ring_dragging || _timer_running || _timer_mode < 2)) {
+    float knob_rad = fmodf(210.0f + sweep, 360.0f) * 0.0174532925f;
+    int16_t kx = 233 + (int16_t)roundf(sinf(knob_rad) * 221.0f);
+    int16_t ky = 233 - (int16_t)roundf(cosf(knob_rad) * 221.0f);
+    canvas.fillCircle(kx, ky, _timer_ring_dragging ? 10 : 8, rgb565(255, 255, 255));
+    canvas.fillCircle(kx, ky, _timer_ring_dragging ? 7 : 5, accent);
+  }
+
+  // Mode header (tappable)
+  char mode_txt[32];
+  if (_timer_alarm_active) {
+    snprintf(mode_txt, sizeof(mode_txt), "ВРЕМЯ ВЫШЛО!");
+  } else if (_timer_mode == 0) {
+    if (_timer_pomo_count > 0) {
+      snprintf(mode_txt, sizeof(mode_txt), "ФОКУС #%u", (unsigned)(_timer_pomo_count + 1));
+    } else {
+      snprintf(mode_txt, sizeof(mode_txt), "ФОКУС");
+    }
+  } else if (_timer_mode == 1) {
+    if (_timer_pomo_count > 0) {
+      snprintf(mode_txt, sizeof(mode_txt), "ОТДЫХ #%u", (unsigned)_timer_pomo_count);
+    } else {
+      snprintf(mode_txt, sizeof(mode_txt), "ОТДЫХ");
+    }
+  } else {
+    snprintf(mode_txt, sizeof(mode_txt), "СЕКУНДОМЕР");
+  }
+  canvas.drawTextCentered(233, 104, mode_txt, accent, 2);
+
+  // Main big time readout
+  uint16_t time_col = _timer_alarm_active ? accent : rgb565(245, 250, 255);
+  if (_timer_mode == 2) {
+    uint32_t total_ds = (uint32_t)(_timer_sec * 10.0f);
+    uint8_t mm = (uint8_t)(total_ds / 600u);
+    uint8_t ss = (uint8_t)((total_ds / 10u) % 60u);
+    uint8_t ds = (uint8_t)(total_ds % 10u);
+    canvas.drawBigTime(218, 180, mm, ss, time_col, true);
+    char dec[6];
+    snprintf(dec, sizeof(dec), ".%u", (unsigned)ds);
+    canvas.drawText(346, 198, dec, accent, 3);
+  } else {
+    uint32_t total_s = (uint32_t)(_timer_sec + 0.5f);
+    uint8_t mm = (uint8_t)(total_s / 60u);
+    uint8_t ss = (uint8_t)(total_s % 60u);
+    bool colon = !_timer_running || (((uint32_t)(_timer_sec * 2.0f) % 2) == 0);
+    canvas.drawBigTime(233, 180, mm, ss, time_col, colon);
+  }
+
+  // Contextual middle area (y = 240..272)
+  uint16_t p_bg = rgb565(22, 28, 40);
+  uint16_t p_bd = rgb565(66, 82, 106);
+  if (_timer_alarm_active) {
+    const char *msg = (_timer_mode == 0) ? "ПОРА ОТДОХНУТЬ!" : "ПОРА В ФОКУС!";
+    canvas.drawTextCentered(233, 248, msg, rgb565(245, 250, 255), 2);
+  } else if (_timer_mode == 2) {
+    if (_timer_lap_count == 0) {
+      canvas.drawTextCentered(233, 252, "КРУГ - ЗАСЕЧЬ ВРЕМЯ", rgb565(115, 130, 150), 1);
+    } else {
+      char ltxt[32];
+      uint32_t d0 = (uint32_t)(_timer_laps[0] * 10.0f);
+      snprintf(ltxt, sizeof(ltxt), "#%u  %02u:%02u.%u",
+               (unsigned)_timer_lap_count, (unsigned)(d0 / 600u), (unsigned)((d0 / 10u) % 60u), (unsigned)(d0 % 10u));
+      canvas.drawTextCentered(233, 238, ltxt, accent, 2);
+      if (_timer_lap_count >= 2) {
+        uint32_t d1 = (uint32_t)(_timer_laps[1] * 10.0f);
+        snprintf(ltxt, sizeof(ltxt), "#%u  %02u:%02u.%u",
+                 (unsigned)(_timer_lap_count - 1), (unsigned)(d1 / 600u), (unsigned)((d1 / 10u) % 60u), (unsigned)(d1 % 10u));
+        canvas.drawTextCentered(233, 260, ltxt, rgb565(145, 165, 188), 1);
+      }
+    }
+  } else if (_timer_running) {
+    const int16_t rx[2] = { 145, 239 };
+    const char *rlbl[2] = { "-1М", "+1М" };
+    for (int i = 0; i < 2; ++i) {
+      bool fl = (_timer_flash_btn == (uint8_t)(4 + i));
+      uint16_t bg = fl ? blend565(p_bg, accent, 140) : p_bg;
+      uint16_t bd = fl ? accent : p_bd;
+      canvas.fillRoundRect(rx[i], 240, 82, 32, 12, bg);
+      canvas.drawRoundRect(rx[i], 240, 82, 32, 12, bd);
+      canvas.drawTextCentered(rx[i] + 41, 249, rlbl[i], rgb565(225, 236, 248), 2);
+    }
+  } else {
+    const int16_t px[4] = { 81, 159, 237, 315 };
+    const char *lbl_f[4] = { "-1М", "+1М", "10М", "25М" };
+    const char *lbl_b[4] = { "-30С", "+30С", "3М", "5М" };
+    const float match_s[4] = { -1.0f, -1.0f, (_timer_mode == 0) ? 600.0f : 180.0f, (_timer_mode == 0) ? 1500.0f : 300.0f };
+    for (int i = 0; i < 4; ++i) {
+      bool fl = (_timer_flash_btn == (uint8_t)(4 + i));
+      bool active_preset = (match_s[i] > 0.0f && fabsf(_timer_custom_sec[_timer_mode] - match_s[i]) < 1.0f);
+      uint16_t bg = fl ? blend565(p_bg, accent, 140) : active_preset ? blend565(p_bg, accent, 45) : p_bg;
+      uint16_t bd = (fl || active_preset) ? accent : p_bd;
+      const char *lbl = (_timer_mode == 0) ? lbl_f[i] : lbl_b[i];
+      uint8_t sc = (strlen(lbl) <= 3) ? 2 : 1;
+      int16_t ty = (sc == 2) ? 249 : 252;
+      canvas.fillRoundRect(px[i], 240, 70, 32, 12, bg);
+      canvas.drawRoundRect(px[i], 240, 70, 32, 12, bd);
+      canvas.drawTextCentered(px[i] + 35, ty, lbl, active_preset ? accent : rgb565(225, 236, 248), sc);
+    }
+  }
+
+  // Transport row (cy = 319, strictly inside r < 170)
+  uint16_t l_bg = (_timer_flash_btn == 1) ? blend565(p_bg, accent, 140) : p_bg;
+  uint16_t l_bd = (_timer_flash_btn == 1) ? accent : rgb565(76, 92, 118);
+  const char *l_txt = _timer_alarm_active                   ? "СТОП"
+                    : (_timer_mode == 2 && _timer_running)  ? "КРУГ"
+                                                            : "СБРОС";
+  canvas.fillRoundRect(104, 296, 86, 46, 22, l_bg);
+  canvas.drawRoundRect(104, 296, 86, 46, 22, l_bd);
+  canvas.drawTextCentered(147, 312, l_txt, rgb565(230, 240, 250), 2);
+
+  // Center circular Play / Pause / Stop button (cx = 233, cy = 319, r = 32)
+  uint16_t c_bg = (_timer_flash_btn == 2) ? rgb565(255, 255, 255)
+                : _timer_running          ? rgb565(215, 70, 82)
+                                          : accent;
+  uint16_t c_fg = rgb565(10, 14, 20);
+  canvas.fillCircle(233, 319, 32, c_bg);
+  if (_timer_alarm_active) {
+    canvas.fillRoundRect(221, 307, 24, 24, 4, c_fg);
+  } else if (_timer_running) {
+    canvas.fillRoundRect(222, 307, 7, 24, 2, c_fg);
+    canvas.fillRoundRect(237, 307, 7, 24, 2, c_fg);
+  } else {
+    canvas.fillTriangle(224, 306, 224, 332, 248, 319, c_fg);
+  }
+
+  uint16_t r_bg = (_timer_flash_btn == 3) ? blend565(p_bg, accent, 140) : p_bg;
+  uint16_t r_bd = (_timer_flash_btn == 3) ? accent : rgb565(76, 92, 118);
+  const char *r_txt = (_timer_alarm_active && _timer_mode < 2) ? "ДАЛЕЕ" : "РЕЖИМ";
+  canvas.fillRoundRect(276, 296, 86, 46, 22, r_bg);
+  canvas.drawRoundRect(276, 296, 86, 46, 22, r_bd);
+  canvas.drawTextCentered(319, 312, r_txt, rgb565(230, 240, 250), 2);
+
+  if (!_timer_running && !_timer_alarm_active && _timer_mode < 2) {
+    canvas.drawTextCentered(233, 366, "КОЛЬЦО: 1-60 МИН", rgb565(105, 120, 140), 1);
+  }
+}
+
+void AppUI::renderMediaCard(GfxCanvas &canvas, uint32_t now_ms) {
+  BleMusic m = {};
+  bool has_m = ble_get_music(m);
+  uint16_t accent = musicAccentColor(m);
+
+  canvas.fillRect(76, 130, 314, 104, 0);
+  uint16_t card_bg = has_m ? blend565(0, accent, 18) : 0;
+  uint16_t card_bd = has_m ? blend565(rgb565(40, 50, 66), accent, m.playing ? 210 : 120) : rgb565(55, 68, 88);
+  canvas.fillRoundRect(76, 130, 314, 104, 18, card_bg);
+  canvas.drawRoundRect(76, 130, 314, 104, 18, card_bd);
+
+  if (has_m) {
+    if (m.app[0]) {
+      canvas.drawTextClipped(92, 142, 92, 336, m.app, accent, 1);
+    } else {
+      canvas.drawText(92, 142, m.playing ? "ИГРАЕТ" : "ПАУЗА", accent, 1);
+    }
+
+    for (int i = 0; i < 5; ++i) {
+      int16_t bx = 342 + i * 6;
+      int16_t bh = m.playing
+                 ? (int16_t)(4 + (int)((sinf((float)now_ms * 0.011f + (float)i * 1.35f) + 1.0f) * 5.0f))
+                 : 3;
+      canvas.fillRoundRect(bx, 152 - bh, 4, bh, 1, accent);
+    }
+
+    const char *title = m.title[0] ? m.title : "МУЗЫКА";
+    drawMarqueeText(canvas, 92, 162, 282, title, rgb565(245, 250, 255), 2, _media_anim_t);
+
+    if (m.artist[0]) {
+      drawMarqueeText(canvas, 92, 196, 282, m.artist, rgb565(190, 208, 228), 2, _media_anim_t);
+    }
+  } else {
+    canvas.drawTextCentered(233, 164, "НЕТ ТРЕКА", rgb565(190, 205, 225), 2);
+    canvas.drawTextCentered(233, 198, "ВКЛЮЧИ МУЗЫКУ НА ТЕЛ.", rgb565(115, 130, 150), 1);
+  }
+}
+
+void AppUI::renderMedia(GfxCanvas &canvas, uint32_t now_ms) {
+  canvas.clear(0);
+
+  BleMusic m = {};
+  bool has_m = ble_get_music(m);
+  uint16_t accent = musicAccentColor(m);
+
+  // Outer 300-deg phone volume ring (r = 215..227, safely outside top status pill <= 210.5)
+  uint16_t track_col = rgb565(24, 30, 42);
+  canvas.drawArc(233, 233, 227, 215, 210.0f, 360.0f, track_col);
+  canvas.drawArc(233, 233, 227, 215, 0.0f, 150.0f, track_col);
+
+  float sweep = ((float)_media_vol_pct / 100.0f) * 300.0f;
+  if (sweep <= 150.0f) {
+    if (sweep > 1.0f) {
+      canvas.drawArc(233, 233, 227, 215, 210.0f, 210.0f + sweep, accent);
+    }
+  } else {
+    canvas.drawArc(233, 233, 227, 215, 210.0f, 360.0f, accent);
+    canvas.drawArc(233, 233, 227, 215, 0.0f, sweep - 150.0f, accent);
+  }
+
+  float knob_rad = fmodf(210.0f + sweep, 360.0f) * 0.0174532925f;
+  int16_t kx = 233 + (int16_t)roundf(sinf(knob_rad) * 221.0f);
+  int16_t ky = 233 - (int16_t)roundf(cosf(knob_rad) * 221.0f);
+  canvas.fillCircle(kx, ky, _media_vol_dragging ? 10 : 8, rgb565(255, 255, 255));
+  canvas.fillCircle(kx, ky, _media_vol_dragging ? 7 : 5, accent);
+
+  if (_media_vol_dragging) {
+    char vline[24];
+    snprintf(vline, sizeof(vline), "ГРОМКОСТЬ %u%%", (unsigned)_media_vol_pct);
+    canvas.drawTextCentered(233, 104, vline, accent, 2);
+  } else {
+    BleWeather w = {};
+    if (ble_get_weather(w)) {
+      char wline[64];
+      const char *cond = weatherCondLabel(w.icon);
+      if (w.city[0] && cond[0]) {
+        snprintf(wline, sizeof(wline), "%s %+d°C %s", w.city, (int)w.temp_c, cond);
+      } else {
+        snprintf(wline, sizeof(wline), "%+d°C %s", (int)w.temp_c, cond);
+      }
+      canvas.drawTextCentered(233, 104, wline, rgb565(120, 225, 255), 2);
+    } else {
+      canvas.drawTextCentered(233, 104,
+                              ble_is_chronos_ready() ? "ПОГОДА: ОЖИДАНИЕ" : "ПОДКЛЮЧИ CHRONOS",
+                              rgb565(135, 150, 170), 2);
+    }
+  }
+
+  renderMediaCard(canvas, now_ms);
+
+  // Circular transport buttons with vector icons
+  constexpr int16_t CY = 282;
+  uint16_t icon_col = rgb565(235, 244, 255);
+  uint16_t c_bg = rgb565(22, 28, 40);
+  uint16_t c_bd = rgb565(72, 88, 114);
+
+  // Prev button (cx = 128, r = 28)
+  uint16_t prev_bg = (_media_flash_btn == 1) ? blend565(c_bg, accent, 140) : c_bg;
+  uint16_t prev_bd = (_media_flash_btn == 1) ? accent : c_bd;
+  canvas.fillCircle(128, CY, 28, prev_bg);
+  canvas.drawCircle(128, CY, 28, prev_bd);
+  canvas.fillRect(116, CY - 9, 4, 18, icon_col);
+  canvas.fillTriangle(121, CY, 138, CY - 9, 138, CY + 9, icon_col);
+
+  // Center Play/Pause button (cx = 233, r = 36)
+  uint16_t play_bg = (_media_flash_btn == 2) ? rgb565(255, 255, 255) : accent;
+  uint16_t play_fg = rgb565(10, 14, 20);
+  canvas.fillCircle(233, CY, 36, play_bg);
+  if (has_m && m.playing) {
+    canvas.fillRoundRect(221, CY - 13, 8, 26, 2, play_fg);
+    canvas.fillRoundRect(237, CY - 13, 8, 26, 2, play_fg);
+  } else {
+    canvas.fillTriangle(223, CY - 14, 223, CY + 14, 249, CY, play_fg);
+  }
+
+  // Next button (cx = 338, r = 28)
+  uint16_t next_bg = (_media_flash_btn == 3) ? blend565(c_bg, accent, 140) : c_bg;
+  uint16_t next_bd = (_media_flash_btn == 3) ? accent : c_bd;
+  canvas.fillCircle(338, CY, 28, next_bg);
+  canvas.drawCircle(338, CY, 28, next_bd);
+  canvas.fillTriangle(345, CY, 328, CY - 9, 328, CY + 9, icon_col);
+  canvas.fillRect(346, CY - 9, 4, 18, icon_col);
+
+  // Compact Mute pill + volume dial hint
+  uint16_t m_bg = (_media_flash_btn == 4) ? rgb565(90, 36, 46) : rgb565(24, 28, 40);
+  uint16_t m_bd = (_media_flash_btn == 4) ? rgb565(255, 110, 130) : rgb565(70, 84, 108);
+  canvas.fillRoundRect(158, 334, 150, 34, 14, m_bg);
+  canvas.drawRoundRect(158, 334, 150, 34, 14, m_bd);
+  canvas.drawTextCentered(233, 344, "БЕЗ ЗВУКА", rgb565(225, 235, 245), 2);
+
+  canvas.drawTextCentered(233, 376, "КОЛЬЦО: ГРОМКОСТЬ", rgb565(105, 120, 140), 1);
+}
+
+void AppUI::renderSettings(GfxCanvas &canvas) {
+  canvas.clear(0);
+
+  uint8_t br = bsp_get_brightness();
+  uint16_t track_col = rgb565(26, 30, 40);
+  uint16_t dial_col = rgb565(255, 185, 40);
+
+  canvas.drawArc(233, 233, 224, 204, 210.0f, 360.0f, track_col);
+  canvas.drawArc(233, 233, 224, 204, 0.0f, 150.0f, track_col);
+
+  float norm = (float)(br - 10) / 90.0f;
+  if (norm < 0.0f) norm = 0.0f;
+  if (norm > 1.0f) norm = 1.0f;
+  float sweep = norm * 300.0f;
+  if (sweep <= 150.0f) {
+    if (sweep > 1.0f) {
+      canvas.drawArc(233, 233, 224, 204, 210.0f, 210.0f + sweep, dial_col);
+    }
+  } else {
+    canvas.drawArc(233, 233, 224, 204, 210.0f, 360.0f, dial_col);
+    canvas.drawArc(233, 233, 224, 204, 0.0f, sweep - 150.0f, dial_col);
+  }
+
+  float knob_deg = fmodf(210.0f + sweep, 360.0f);
+  float knob_rad = knob_deg * 0.0174532925f;
+  int16_t kx = 233 + (int16_t)roundf(sinf(knob_rad) * 214.0f);
+  int16_t ky = 233 - (int16_t)roundf(cosf(knob_rad) * 214.0f);
+  canvas.fillCircle(kx, ky, 13, rgb565(255, 255, 255));
+  canvas.fillCircle(kx, ky, 9, dial_col);
+
+  renderTopClock(canvas, 44);
+  canvas.drawTextCentered(233, 68, "НАСТРОЙКИ", rgb565(135, 155, 180), 2);
+  canvas.drawTextCentered(233, 94, "ЯРКОСТЬ", rgb565(150, 160, 175), 1);
+
+  char br_str[16];
+  snprintf(br_str, sizeof(br_str), "%u%%", br);
+  canvas.drawTextCentered(233, 112, br_str, dial_col, 4);
+
+  // Row 1 (inside r < 170): ЗВУК (83, 174, 144, 60) & СОН (239, 174, 144, 60)
+  uint8_t vol = audio_get_volume_level();
+  uint16_t vol_bg = (vol > 0) ? rgb565(18, 48, 38) : rgb565(42, 22, 28);
+  uint16_t vol_bd = (vol > 0) ? rgb565(70, 235, 145) : rgb565(185, 75, 90);
+  uint16_t vol_fg = (vol > 0) ? rgb565(120, 255, 175) : rgb565(255, 125, 140);
+  canvas.fillRoundRect(83, 174, 144, 60, 16, vol_bg);
+  canvas.drawRoundRect(83, 174, 144, 60, 16, vol_bd);
+  canvas.drawTextCentered(155, 185, "ЗВУК", rgb565(150, 185, 170), 1);
+  canvas.drawTextCentered(155, 204, volumeLabel(vol), vol_fg, 2);
+
+  bool slp_on = (_sleep_idx > 0);
+  uint16_t slp_bg = slp_on ? rgb565(22, 36, 56) : rgb565(28, 30, 38);
+  uint16_t slp_bd = slp_on ? rgb565(90, 170, 255) : rgb565(70, 80, 96);
+  uint16_t slp_fg = slp_on ? rgb565(160, 215, 255) : rgb565(165, 175, 190);
+  canvas.fillRoundRect(239, 174, 144, 60, 16, slp_bg);
+  canvas.drawRoundRect(239, 174, 144, 60, 16, slp_bd);
+  canvas.drawTextCentered(311, 185, "СОН ЭКРАНА", rgb565(145, 170, 200), 1);
+  canvas.drawTextCentered(311, 204, sleepLabel(_sleep_idx), slp_fg, 2);
+
+  // Row 2 (inside r < 170): BT (83, 246, 144, 60) & НАЙТИ ТЕЛ (239, 246, 144, 60)
+  bool bt_conn = ble_is_connected();
+  bool bt_ready = ble_is_chronos_ready();
+  uint8_t hcnt = ble_get_history_count();
+  uint16_t bt_bg = bt_ready ? rgb565(18, 44, 62) : (bt_conn ? rgb565(48, 34, 14) : rgb565(24, 28, 38));
+  uint16_t bt_bd = bt_ready ? rgb565(60, 185, 255) : (bt_conn ? rgb565(255, 185, 40) : rgb565(65, 78, 95));
+  uint16_t bt_fg = bt_ready ? rgb565(100, 225, 255) : (bt_conn ? rgb565(255, 205, 80) : rgb565(175, 190, 210));
+  canvas.fillRoundRect(83, 246, 144, 60, 16, bt_bg);
+  canvas.drawRoundRect(83, 246, 144, 60, 16, bt_bd);
+  canvas.drawTextCentered(155, 257, (hcnt > 0) ? "УВЕДОМЛ." : "BLUETOOTH", rgb565(140, 175, 205), 1);
+
+  char line[24];
+  if (hcnt > 0) {
+    snprintf(line, sizeof(line), "BT (%u)", (unsigned)hcnt);
+  } else if (bt_ready) {
+    snprintf(line, sizeof(line), "OK");
+  } else if (bt_conn) {
+    snprintf(line, sizeof(line), "CHRONOS");
+  } else {
+    snprintf(line, sizeof(line), "ЖДЕТ");
+  }
+  canvas.drawTextCentered(155, 276, line, bt_fg, 2);
+
+  bool fp = ble_is_find_phone_active();
+  uint16_t fp_bg = fp ? rgb565(75, 36, 16) : rgb565(24, 28, 40);
+  uint16_t fp_bd = fp ? rgb565(255, 160, 50) : (bt_ready ? rgb565(75, 95, 125) : rgb565(50, 58, 72));
+  uint16_t fp_fg = fp ? rgb565(255, 205, 95) : (bt_ready ? rgb565(215, 230, 245) : rgb565(115, 128, 145));
+  canvas.fillRoundRect(239, 246, 144, 60, 16, fp_bg);
+  canvas.drawRoundRect(239, 246, 144, 60, 16, fp_bd);
+  canvas.drawTextCentered(311, 257, "ТЕЛЕФОН", rgb565(150, 168, 190), 1);
+  canvas.drawTextCentered(311, 276, fp ? "ЗВОНИТ!" : "НАЙТИ", fp_fg, 2);
+
+  canvas.drawTextCentered(233, 336, "КОЛЬЦО: ЯРКОСТЬ", rgb565(115, 128, 145), 1);
+}
+
+void AppUI::renderBottomNav(GfxCanvas &canvas) {
+  canvas.fillRoundRect(102, 392, 262, 40, 20, 0);
+  canvas.drawRoundRect(102, 392, 262, 40, 20, rgb565(50, 60, 76));
+
+  canvas.drawTextCentered(126, 405, "<", rgb565(180, 195, 215), 2);
+  canvas.drawTextCentered(340, 405, ">", rgb565(180, 195, 215), 2);
+
+  for (int i = 0; i < (int)ScreenId::COUNT; ++i) {
+    int16_t cx = 177 + i * 28;
+    bool active = (i == (int)_screen);
+    canvas.fillCircle(cx, 412, active ? 7 : 4, active ? rgb565(0, 230, 255) : rgb565(80, 92, 110));
+  }
+}
