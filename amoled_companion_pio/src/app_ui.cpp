@@ -1187,7 +1187,7 @@ void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_r
   }
 }
 
-DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
+RenderPlan AppUI::planRender(const GfxCanvas &canvas, uint32_t now_ms) {
   uint8_t ch = 0, cm = 0, cs = 0;
   bsp_time_get(ch, cm, cs);
   int cur_min = (int)ch * 60 + (int)cm;
@@ -1210,16 +1210,15 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   }
 
   if (_power_mode == DisplayPowerMode::PANEL_OFF) {
-    return { 0, 0 };
+    return { RenderPass::NONE, { 0, 0, 0, 0 } };
   }
 
   if (_power_mode == DisplayPowerMode::AOD_DIM) {
     if (_full_redraw_frames > 0) {
-      renderAod(canvas);
       _full_redraw_frames--;
-      return { 0, LCD_HEIGHT };
+      return { RenderPass::AOD, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
     }
-    return { 0, 0 };
+    return { RenderPass::NONE, { 0, 0, 0, 0 } };
   }
 
   bool call_active = ble_is_call_active();
@@ -1230,33 +1229,33 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   }
 
   if (call_active) {
-    renderIncomingCall(canvas, now_ms);
     if (_full_redraw_frames > 0) _full_redraw_frames--;
-    return { 0, LCD_HEIGHT };
+    return { RenderPass::INCOMING_CALL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
   }
 
   if (_locked) {
     int16_t knob_x = 113 + (int16_t)roundf(_lock_progress * 240.0f);
     uint8_t unread = ble_get_unread_count();
-    if (_full_redraw_frames > 0 || knob_x != _lock_last_knob_x ||
-        unread != _lock_last_unread || cur_min != _lock_last_min) {
+    if (_full_redraw_frames > 0 || unread != _lock_last_unread || cur_min != _lock_last_min) {
       _lock_last_knob_x = knob_x;
       _lock_last_unread = unread;
       _lock_last_min = cur_min;
-      renderLockScreen(canvas, now_ms);
       if (_full_redraw_frames > 0) _full_redraw_frames--;
-      return { 0, LCD_HEIGHT };
+      return { RenderPass::LOCK_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
     }
-    return { 0, 0 };
+    if (knob_x != _lock_last_knob_x) {
+      _lock_last_knob_x = knob_x;
+      return { RenderPass::LOCK_SLIDER, { 80, 314, 386, 378 } };
+    }
+    return { RenderPass::NONE, { 0, 0, 0, 0 } };
   }
 
   if (_weather_popup) {
     if (_full_redraw_frames > 0) {
-      renderWeatherPopup(canvas);
       _full_redraw_frames--;
-      return { 0, LCD_HEIGHT };
+      return { RenderPass::WEATHER_POPUP, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
     }
-    return { 0, 0 };
+    return { RenderPass::NONE, { 0, 0, 0, 0 } };
   }
 
   BleNav nv = {};
@@ -1267,11 +1266,10 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   }
   if (nav_active) {
     if (_full_redraw_frames > 0) {
-      renderNavOverlay(canvas);
       _full_redraw_frames--;
-      return { 0, LCD_HEIGHT };
+      return { RenderPass::NAV_OVERLAY, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
     }
-    return { 0, 0 };
+    return { RenderPass::NONE, { 0, 0, 0, 0 } };
   }
 
   bool popup_active = ble_has_active_popup(now_ms);
@@ -1283,10 +1281,8 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
   }
 
   if (popup_active) {
-    renderNotificationPopup(canvas);
-    renderBottomNav(canvas);
     if (_full_redraw_frames > 0) _full_redraw_frames--;
-    return { 0, LCD_HEIGHT };
+    return { RenderPass::NOTIF_POPUP, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
   }
 
   switch (_screen) {
@@ -1301,24 +1297,19 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
         requestFullRedraw();
       }
       if (_full_redraw_frames > 0) {
-        renderEyes(canvas, true, now_ms);
-        renderTopStatus(canvas);
-        renderBottomNav(canvas);
         _full_redraw_frames--;
         _eyes_settle_frames = 0;
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::EYES_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
       if (eyesAnimating()) {
-        _eyes_settle_frames = 2;
-        renderEyes(canvas, false, now_ms);
-        return { 118, 318 };
+        _eyes_settle_frames = 1;
+        return { RenderPass::EYES_ANIM, { 56, 118, 410, 318 } };
       }
       if (_eyes_settle_frames > 0) {
         _eyes_settle_frames--;
-        renderEyes(canvas, false, now_ms);
-        return { 118, 318 };
+        return { RenderPass::EYES_ANIM, { 56, 118, 410, 318 } };
       }
-      return { 0, 0 };
+      return { RenderPass::NONE, { 0, 0, 0, 0 } };
     }
     case ScreenId::TIMER: {
       uint32_t disp_tick = (_timer_mode == 2 && _timer_running)
@@ -1347,14 +1338,10 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
         requestSingleRedraw();
       }
       if (_full_redraw_frames > 0) {
-        renderTimer(canvas, now_ms);
-        renderTopStatus(canvas);
-        renderTouchCursor(canvas);
-        renderBottomNav(canvas);
         _full_redraw_frames--;
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::TIMER_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
-      return { 0, 0 };
+      return { RenderPass::NONE, { 0, 0, 0, 0 } };
     }
     case ScreenId::MEDIA: {
       uint32_t mver = ble_get_music_version();
@@ -1381,18 +1368,13 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
         requestFullRedraw();
       }
       if (_full_redraw_frames > 0) {
-        renderMedia(canvas, now_ms);
-        renderTopStatus(canvas);
-        renderTouchCursor(canvas);
-        renderBottomNav(canvas);
         _full_redraw_frames--;
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::MEDIA_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
       if (animated) {
-        renderMediaCard(canvas, now_ms);
-        return { 118, 240 };
+        return { RenderPass::MEDIA_CARD, { 68, 118, 398, 238 } };
       }
-      return { 0, 0 };
+      return { RenderPass::NONE, { 0, 0, 0, 0 } };
     }
     case ScreenId::CLOCK: {
       uint16_t mv = bsp_batt_get_mv();
@@ -1428,23 +1410,17 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
       }
       if (_full_redraw_frames > 0) {
         _last_clock_sec = (int)cs;
-        renderClock(canvas, true);
-        renderTouchCursor(canvas);
-        renderBottomNav(canvas);
         _full_redraw_frames--;
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::CLOCK_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
       if (sec_changed) {
         _last_clock_sec = (int)cs;
         if (_clock_style == 0) {
-          renderClock(canvas, false);
-          return { 94, 194 };
+          return { RenderPass::CLOCK_TIME_ONLY, { 88, 94, 378, 194 } };
         }
-        renderClock(canvas, true);
-        renderBottomNav(canvas);
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::CLOCK_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
-      return { 0, 0 };
+      return { RenderPass::NONE, { 0, 0, 0, 0 } };
     }
     case ScreenId::SETTINGS: {
       uint8_t br = bsp_get_brightness();
@@ -1466,18 +1442,83 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
         requestSingleRedraw();
       }
       if (_full_redraw_frames > 0) {
-        renderSettings(canvas);
-        renderTouchCursor(canvas);
-        renderBottomNav(canvas);
         _full_redraw_frames--;
-        return { 0, LCD_HEIGHT };
+        return { RenderPass::SETTINGS_FULL, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
       }
-      return { 0, 0 };
+      return { RenderPass::NONE, { 0, 0, 0, 0 } };
     }
     default:
+      return { RenderPass::FALLBACK_EMPTY, { 0, 0, LCD_WIDTH, LCD_HEIGHT } };
+  }
+}
+
+void AppUI::drawPlan(GfxCanvas &canvas, const RenderPlan &plan, uint32_t now_ms) {
+  switch (plan.pass) {
+    case RenderPass::AOD:
+      renderAod(canvas);
+      break;
+    case RenderPass::INCOMING_CALL:
+      renderIncomingCall(canvas, now_ms);
+      break;
+    case RenderPass::LOCK_FULL:
+      renderLockScreen(canvas, now_ms);
+      break;
+    case RenderPass::LOCK_SLIDER:
+      renderLockSlider(canvas);
+      break;
+    case RenderPass::WEATHER_POPUP:
+      renderWeatherPopup(canvas);
+      break;
+    case RenderPass::NAV_OVERLAY:
+      renderNavOverlay(canvas);
+      break;
+    case RenderPass::NOTIF_POPUP:
+      renderNotificationPopup(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::EYES_FULL:
+      renderEyes(canvas, true, now_ms);
+      renderTopStatus(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::EYES_ANIM:
+      renderEyes(canvas, false, now_ms);
+      break;
+    case RenderPass::TIMER_FULL:
+      renderTimer(canvas, now_ms);
+      renderTopStatus(canvas);
+      renderTouchCursor(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::MEDIA_FULL:
+      renderMedia(canvas, now_ms);
+      renderTopStatus(canvas);
+      renderTouchCursor(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::MEDIA_CARD:
+      renderMediaCard(canvas, now_ms);
+      break;
+    case RenderPass::CLOCK_FULL:
+      renderClock(canvas, true);
+      renderTouchCursor(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::CLOCK_TIME_ONLY:
+      renderClock(canvas, false);
+      break;
+    case RenderPass::SETTINGS_FULL:
+      renderSettings(canvas);
+      renderTouchCursor(canvas);
+      renderBottomNav(canvas);
+      break;
+    case RenderPass::FALLBACK_EMPTY:
       canvas.clear(0);
       renderBottomNav(canvas);
-      return { 0, LCD_HEIGHT };
+      break;
+    case RenderPass::NONE:
+    default:
+      break;
   }
 }
 
@@ -1628,6 +1669,15 @@ void AppUI::renderLockScreen(GfxCanvas &canvas, uint32_t now_ms) {
     canvas.drawTextCentered(233, 244, wline, rgb565(120, 215, 255), 2);
   }
 
+  renderLockSlider(canvas);
+  canvas.drawTextCentered(233, 396, "СВАЙП ВПРАВО", rgb565(72, 84, 102), 1);
+}
+
+void AppUI::renderLockSlider(GfxCanvas &canvas) {
+  uint16_t accent = moodColor(_mood);
+  // Clear only the slider bounding box (80, 314, 306x64) for fast 2D dirty-rect updates
+  canvas.fillRect(80, 314, 306, 64, 0);
+
   // Slide-to-unlock track (x=83, y=316, w=300, h=60, r=30)
   int16_t knob_x = 113 + (int16_t)roundf(_lock_progress * 240.0f);
   canvas.fillRoundRect(83, 316, 300, 60, 30, rgb565(18, 24, 34));
@@ -1648,8 +1698,6 @@ void AppUI::renderLockScreen(GfxCanvas &canvas, uint32_t now_ms) {
   uint16_t arrow_col = rgb565(12, 18, 28);
   canvas.fillCircle(knob_x, 346, 25, knob_bg);
   canvas.fillTriangle(knob_x - 6, 336, knob_x - 6, 356, knob_x + 10, 346, arrow_col);
-
-  canvas.drawTextCentered(233, 396, "СВАЙП ВПРАВО", rgb565(72, 84, 102), 1);
 }
 
 static void drawWrapArc(GfxCanvas &canvas, int16_t cx, int16_t cy, int16_t r_out, int16_t r_in,
@@ -1778,14 +1826,19 @@ void AppUI::renderClock(GfxCanvas &canvas, bool full_frame) {
       snprintf(wtxt, sizeof(wtxt), "%u%%/Ч", (unsigned)pph);
       canvas.drawTextCentered(233, WY + 18, wtxt, rgb565(120, 148, 175), 1);
     } else {
+      PwrLogSummary sum = {};
+      pwr_log_get_summary(sum);
+      uint8_t show_slp = (sum.last_slp_pct > 0) ? sum.last_slp_pct
+                       : (sum.avg_slp_pct > 0)  ? sum.avg_slp_pct
+                                                : bsp_pm_sleep_pct();
       canvas.drawRing(233, WY, WR, WR - 4, rgb565(65, 165, 235));
-      snprintf(wtxt, sizeof(wtxt), "CPU %u", (unsigned)getCpuFrequencyMhz());
-      canvas.drawTextCentered(233, WY - 22, wtxt, rgb565(120, 215, 255), 1);
+      snprintf(wtxt, sizeof(wtxt), "SLP %u%%", (unsigned)show_slp);
+      canvas.drawTextCentered(233, WY - 23, wtxt, rgb565(120, 235, 170), 1);
       snprintf(wtxt, sizeof(wtxt), "%d°C", (int)temp_c);
       uint16_t tcol = (temp_c >= 65) ? rgb565(255, 165, 60) : rgb565(235, 245, 255);
-      canvas.drawTextCentered(233, WY - 4, wtxt, tcol, 2);
-      snprintf(wtxt, sizeof(wtxt), "SLP %u%%", (unsigned)bsp_pm_sleep_pct());
-      canvas.drawTextCentered(233, WY + 20, wtxt, rgb565(120, 235, 170), 1);
+      canvas.drawTextCentered(233, WY - 6, wtxt, tcol, 2);
+      snprintf(wtxt, sizeof(wtxt), "W:%u D:%u", (unsigned)sum.total_wakes, (unsigned)sum.total_ble_disc);
+      canvas.drawTextCentered(233, WY + 18, wtxt, rgb565(145, 185, 225), 1);
     }
 
     // Right: Notifications / Playing Music
@@ -1822,6 +1875,34 @@ void AppUI::renderClock(GfxCanvas &canvas, bool full_frame) {
       canvas.drawNoteIcon(122, 343, accent);
       const char *title = m.title[0] ? m.title : "МУЗЫКА";
       canvas.drawTextClipped(144, 336, 144, 358, title, rgb565(235, 244, 255), 2);
+    } else if (_clock_metric_page == 1) {
+      PwrLogSummary sum = {};
+      pwr_log_get_summary(sum);
+      // Mini battery discharge sparkline (108..258, y=326..360)
+      canvas.fillRect(108, 343, 150, 1, rgb565(34, 46, 64));
+      uint16_t line_col = rgb565(90, 225, 165);
+      if (sum.sample_count >= 2) {
+        int16_t px_prev = 0, py_prev = 0;
+        for (uint8_t i = 0; i < sum.sample_count; ++i) {
+          int16_t px = (int16_t)(108 + ((int32_t)i * 150) / (sum.sample_count - 1));
+          uint8_t bp = (sum.bat_pct[i] > 100) ? 100 : sum.bat_pct[i];
+          int16_t py = (int16_t)(359 - ((int32_t)bp * 32) / 100);
+          if (i > 0) {
+            canvas.drawThickLine(px_prev, py_prev, px, py, 2, line_col);
+          }
+          px_prev = px;
+          py_prev = py;
+        }
+        canvas.fillCircle(px_prev, py_prev, 3, rgb565(225, 255, 235));
+      } else if (sum.sample_count == 1) {
+        uint8_t bp = (sum.bat_pct[0] > 100) ? 100 : sum.bat_pct[0];
+        int16_t py = (int16_t)(359 - ((int32_t)bp * 32) / 100);
+        canvas.fillCircle(183, py, 3, rgb565(225, 255, 235));
+      }
+      snprintf(wtxt, sizeof(wtxt), "СОН %u%%/Ч", (unsigned)bsp_batt_get_sleep_drain_pph());
+      canvas.drawText(268, 327, wtxt, rgb565(120, 235, 170), 1);
+      snprintf(wtxt, sizeof(wtxt), "АКТ %u%%/Ч", (unsigned)bsp_batt_get_active_drain_pph());
+      canvas.drawText(268, 345, wtxt, rgb565(255, 195, 95), 1);
     } else {
       uint32_t up_min = millis() / 60000UL;
       char bline[48];

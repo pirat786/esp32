@@ -1,135 +1,38 @@
 #include "gfx_canvas.h"
+#include "ui_font.h"
 
 #include <string.h>
 #include <math.h>
 
-// Compact 5x7 digit glyphs ('0'..'9')
-static const uint8_t FONT5X7_DIGITS[10][5] = {
-  {0x3E,0x51,0x49,0x45,0x3E}, // '0'
-  {0x00,0x42,0x7F,0x40,0x00}, // '1'
-  {0x42,0x61,0x51,0x49,0x46}, // '2'
-  {0x21,0x41,0x45,0x4B,0x31}, // '3'
-  {0x18,0x14,0x12,0x7F,0x10}, // '4'
-  {0x27,0x45,0x45,0x45,0x39}, // '5'
-  {0x3C,0x4A,0x49,0x49,0x30}, // '6'
-  {0x01,0x71,0x09,0x05,0x03}, // '7'
-  {0x36,0x49,0x49,0x49,0x36}, // '8'
-  {0x06,0x49,0x49,0x29,0x1E}, // '9'
-};
-
-static const uint8_t *lookupSymbolGlyph(uint16_t cp) {
-  static const uint8_t G_SPACE[5] = {0x00,0x00,0x00,0x00,0x00};
-  static const uint8_t G_EXCL[5]  = {0x00,0x00,0x5F,0x00,0x00};
-  static const uint8_t G_QUOT[5]  = {0x00,0x07,0x00,0x07,0x00};
-  static const uint8_t G_PCT[5]   = {0x23,0x13,0x08,0x64,0x62};
-  static const uint8_t G_APOS[5]  = {0x00,0x05,0x03,0x00,0x00};
-  static const uint8_t G_LPAR[5]  = {0x00,0x1C,0x22,0x41,0x00};
-  static const uint8_t G_RPAR[5]  = {0x00,0x41,0x22,0x1C,0x00};
-  static const uint8_t G_PLUS[5]  = {0x08,0x08,0x3E,0x08,0x08};
-  static const uint8_t G_COMMA[5] = {0x00,0x50,0x30,0x00,0x00};
-  static const uint8_t G_MINUS[5] = {0x08,0x08,0x08,0x08,0x08};
-  static const uint8_t G_DOT[5]   = {0x00,0x60,0x60,0x00,0x00};
-  static const uint8_t G_SLASH[5] = {0x20,0x10,0x08,0x04,0x02};
-  static const uint8_t G_COLON[5] = {0x00,0x36,0x36,0x00,0x00};
-  static const uint8_t G_LT[5]    = {0x08,0x14,0x22,0x41,0x00};
-  static const uint8_t G_EQ[5]    = {0x14,0x14,0x14,0x14,0x14};
-  static const uint8_t G_GT[5]    = {0x00,0x41,0x22,0x14,0x08};
-  static const uint8_t G_QMARK[5] = {0x02,0x01,0x51,0x09,0x06};
-  static const uint8_t G_AT[5]    = {0x32,0x49,0x79,0x41,0x3E};
-  static const uint8_t G_UNDER[5] = {0x40,0x40,0x40,0x40,0x40};
-  static const uint8_t G_PIPE[5]  = {0x00,0x00,0x7F,0x00,0x00};
-  static const uint8_t G_DEG[5]   = {0x06,0x09,0x09,0x06,0x00};
-  switch (cp) {
-    case ' ':  return G_SPACE;
-    case '!':  return G_EXCL;
-    case '"':  return G_QUOT;
-    case '%':  return G_PCT;
-    case '\'': return G_APOS;
-    case '(':  return G_LPAR;
-    case ')':  return G_RPAR;
-    case '+':  return G_PLUS;
-    case ',':  return G_COMMA;
-    case '-':  return G_MINUS;
-    case '.':  return G_DOT;
-    case '/':  return G_SLASH;
-    case ':':  return G_COLON;
-    case '<':  return G_LT;
-    case '=':  return G_EQ;
-    case '>':  return G_GT;
-    case '@':  return G_AT;
-    case '_':    return G_UNDER;
-    case '|':    return G_PIPE;
-    case 0x00B0: return G_DEG;
-    default:     return G_QMARK;
-  }
+static const AaFont &selectAaFont(uint8_t scale) {
+  if (scale <= 1) return FONT_S;
+  if (scale == 2) return FONT_M;
+  return FONT_L;
 }
 
-// Compact 5x7 uppercase Latin bitmap font ('A'..'Z') for app names and mixed notifications
-static const uint8_t FONT5X7_LATIN[26][5] = {
-  {0x7E,0x11,0x11,0x11,0x7E}, // A
-  {0x7F,0x49,0x49,0x49,0x36}, // B
-  {0x3E,0x41,0x41,0x41,0x22}, // C
-  {0x7F,0x41,0x41,0x22,0x1C}, // D
-  {0x7F,0x49,0x49,0x49,0x41}, // E
-  {0x7F,0x09,0x09,0x09,0x01}, // F
-  {0x3E,0x41,0x49,0x49,0x7A}, // G
-  {0x7F,0x08,0x08,0x08,0x7F}, // H
-  {0x00,0x41,0x7F,0x41,0x00}, // I
-  {0x20,0x40,0x41,0x3F,0x01}, // J
-  {0x7F,0x08,0x14,0x22,0x41}, // K
-  {0x7F,0x40,0x40,0x40,0x40}, // L
-  {0x7F,0x02,0x0C,0x02,0x7F}, // M
-  {0x7F,0x04,0x08,0x10,0x7F}, // N
-  {0x3E,0x41,0x41,0x41,0x3E}, // O
-  {0x7F,0x09,0x09,0x09,0x06}, // P
-  {0x3E,0x41,0x51,0x21,0x5E}, // Q
-  {0x7F,0x09,0x19,0x29,0x46}, // R
-  {0x46,0x49,0x49,0x49,0x31}, // S
-  {0x01,0x01,0x7F,0x01,0x01}, // T
-  {0x3F,0x40,0x40,0x40,0x3F}, // U
-  {0x1F,0x20,0x40,0x20,0x1F}, // V
-  {0x3F,0x40,0x38,0x40,0x3F}, // W
-  {0x63,0x14,0x08,0x14,0x63}, // X
-  {0x07,0x08,0x70,0x08,0x07}, // Y
-  {0x61,0x51,0x49,0x45,0x43}, // Z
-};
-
-// 5x7 uppercase Cyrillic bitmap font (А..Я = U+0410..U+042F, plus Ё = U+0401 at index 32)
-static const uint8_t FONT5X7_CYR[33][5] = {
-  {0x7E,0x11,0x11,0x11,0x7E}, // А
-  {0x7F,0x49,0x49,0x49,0x31}, // Б
-  {0x7F,0x49,0x49,0x49,0x36}, // В
-  {0x7F,0x01,0x01,0x01,0x01}, // Г
-  {0x60,0x3F,0x21,0x3F,0x60}, // Д
-  {0x7F,0x49,0x49,0x49,0x41}, // Е
-  {0x63,0x14,0x7F,0x14,0x63}, // Ж
-  {0x22,0x41,0x49,0x49,0x36}, // З
-  {0x7F,0x10,0x08,0x04,0x7F}, // И
-  {0x7C,0x21,0x12,0x09,0x7C}, // Й
-  {0x7F,0x08,0x14,0x22,0x41}, // К
-  {0x40,0x3F,0x01,0x01,0x7F}, // Л
-  {0x7F,0x02,0x0C,0x02,0x7F}, // М
-  {0x7F,0x08,0x08,0x08,0x7F}, // Н
-  {0x3E,0x41,0x41,0x41,0x3E}, // О
-  {0x7F,0x01,0x01,0x01,0x7F}, // П
-  {0x7F,0x09,0x09,0x09,0x06}, // Р
-  {0x3E,0x41,0x41,0x41,0x22}, // С
-  {0x01,0x01,0x7F,0x01,0x01}, // Т
-  {0x47,0x48,0x48,0x28,0x1F}, // У
-  {0x1C,0x22,0x7F,0x22,0x1C}, // Ф
-  {0x63,0x14,0x08,0x14,0x63}, // Х
-  {0x3F,0x20,0x20,0x3F,0x60}, // Ц
-  {0x07,0x08,0x08,0x08,0x7F}, // Ч
-  {0x7F,0x40,0x7F,0x40,0x7F}, // Ш
-  {0x3F,0x20,0x3F,0x20,0x7F}, // Щ
-  {0x01,0x7F,0x48,0x48,0x30}, // Ъ
-  {0x7F,0x48,0x30,0x00,0x7F}, // Ы
-  {0x7F,0x48,0x48,0x48,0x30}, // Ь
-  {0x22,0x41,0x49,0x49,0x3E}, // Э
-  {0x7F,0x08,0x3E,0x41,0x3E}, // Ю
-  {0x46,0x29,0x19,0x09,0x7F}, // Я
-  {0x7C,0x55,0x54,0x55,0x44}, // Ё
-};
+static const AaGlyph *findAaGlyph(const AaFont &f, uint16_t cp) {
+  // Binary search sorted codepoints table
+  int lo = 0;
+  int hi = (int)f.count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint16_t v = f.codepoints[mid];
+    if (v == cp) return &f.glyphs[mid];
+    if (v < cp) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  // Fallback to '?' (index 31 if ASCII starts at 0x20, or binary search)
+  lo = 0;
+  hi = (int)f.count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint16_t v = f.codepoints[mid];
+    if (v == '?') return &f.glyphs[mid];
+    if (v < '?') lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return &f.glyphs[0];
+}
 
 static uint16_t decodeUtf8(const char *&p) {
   uint8_t b0 = (uint8_t)(*p++);
@@ -152,58 +55,104 @@ static uint16_t decodeUtf8(const char *&p) {
   return '?';
 }
 
+static inline int32_t isqrt32(int32_t n) {
+  if (n <= 0) return 0;
+  uint32_t x = (uint32_t)n;
+  uint32_t res = 0;
+  uint32_t bit = 1UL << 30;
+  while (bit > x) bit >>= 2;
+  while (bit != 0) {
+    if (x >= res + bit) {
+      x -= res + bit;
+      res = (res >> 1) + bit;
+    } else {
+      res >>= 1;
+    }
+    bit >>= 2;
+  }
+  return (int32_t)res;
+}
+
 GfxCanvas::GfxCanvas(uint16_t *buf, int16_t w, int16_t h)
-  : _buf(buf), _w(w), _h(h) {}
+  : _buf(buf), _w(w), _h(h), _win_x(0), _win_y(0), _win_w(w), _win_h(h), _precleared_zero(false) {}
+
+void GfxCanvas::setWindow(uint16_t *buf, int16_t wx, int16_t wy, int16_t ww, int16_t wh, bool precleared_zero) {
+  _buf = buf;
+  _win_x = wx;
+  _win_y = wy;
+  _win_w = ww;
+  _win_h = wh;
+  _precleared_zero = precleared_zero;
+}
 
 void GfxCanvas::clear(uint16_t color) {
-  if (!_buf) return;
-  size_t total = (size_t)_w * _h;
+  if (!_buf || _win_w <= 0 || _win_h <= 0) return;
+  if (color == 0 && _precleared_zero) {
+    _precleared_zero = false;
+    return;
+  }
+  _precleared_zero = false;
+  size_t total = (size_t)_win_w * (size_t)_win_h;
   if (color == 0) {
     memset(_buf, 0, total * sizeof(uint16_t));
     return;
   }
   uint32_t pair = ((uint32_t)color << 16) | color;
-  uint32_t *p32 = (uint32_t *)_buf;
-  size_t pairs = total >> 1;
-  for (size_t i = 0; i < pairs; ++i) {
-    p32[i] = pair;
+  size_t i = 0;
+  if ((((uintptr_t)_buf & 2u) != 0) && total > 0) {
+    _buf[i++] = color;
   }
-  if (total & 1) {
-    _buf[total - 1] = color;
+  uint32_t *p32 = (uint32_t *)(_buf + i);
+  size_t pairs = (total - i) >> 1;
+  for (size_t p = 0; p < pairs; ++p) {
+    p32[p] = pair;
+  }
+  i += pairs << 1;
+  if (i < total) {
+    _buf[i] = color;
   }
 }
 
 void GfxCanvas::setPixel(int16_t x, int16_t y, uint16_t color) {
-  if (x < 0 || x >= _w || y < 0 || y >= _h) return;
-  _buf[y * _w + x] = color;
+  if (!_buf) return;
+  int16_t lx = x - _win_x;
+  int16_t ly = y - _win_y;
+  if (lx < 0 || lx >= _win_w || ly < 0 || ly >= _win_h) return;
+  _buf[(size_t)ly * (size_t)_win_w + (size_t)lx] = color;
 }
 
 void GfxCanvas::drawHLine(int16_t x, int16_t y, int16_t w, uint16_t color) {
-  if (y < 0 || y >= _h || w <= 0) return;
-  int16_t x0 = x < 0 ? 0 : x;
-  int16_t x1 = (x + w > _w) ? _w : (x + w);
-  if (x0 >= x1) return;
-  uint16_t *row = _buf + y * _w;
-  int16_t i = x0;
-  if ((i & 1) && i < x1) {
+  if (!_buf || w <= 0) return;
+  int16_t ly = y - _win_y;
+  if (ly < 0 || ly >= _win_h) return;
+  int16_t lx0 = x - _win_x;
+  int16_t lx1 = lx0 + w;
+  if (lx0 < 0) lx0 = 0;
+  if (lx1 > _win_w) lx1 = _win_w;
+  if (lx0 >= lx1) return;
+  uint16_t *row = _buf + (size_t)ly * (size_t)_win_w;
+  int16_t i = lx0;
+  if ((((uintptr_t)(row + i) & 2u) != 0) && i < lx1) {
     row[i++] = color;
   }
   uint32_t pair = ((uint32_t)color << 16) | color;
   uint32_t *p32 = (uint32_t *)(row + i);
-  int16_t pairs = (x1 - i) >> 1;
+  int16_t pairs = (lx1 - i) >> 1;
   for (int16_t p = 0; p < pairs; ++p) {
     p32[p] = pair;
   }
   i += pairs << 1;
-  if (i < x1) {
+  if (i < lx1) {
     row[i] = color;
   }
 }
 
 void GfxCanvas::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
   if (w <= 0 || h <= 0) return;
-  int16_t y0 = y < 0 ? 0 : y;
-  int16_t y1 = (y + h > _h) ? _h : (y + h);
+  int16_t win_y1 = _win_y + _win_h;
+  if (y + h <= _win_y || y >= win_y1) return;
+  int16_t y0 = (y < _win_y) ? _win_y : y;
+  int16_t y1 = (y + h > win_y1) ? win_y1 : (y + h);
   for (int16_t row = y0; row < y1; ++row) {
     drawHLine(x, row, w, color);
   }
@@ -211,21 +160,36 @@ void GfxCanvas::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t co
 
 void GfxCanvas::fillCircle(int16_t cx, int16_t cy, int16_t r, uint16_t color) {
   if (r < 0) return;
+  if (cy + r < _win_y || cy - r >= _win_y + _win_h) return;
   if (r == 0) {
     setPixel(cx, cy, color);
     return;
   }
-  int32_t r2 = (int32_t)r * r;
-  for (int16_t dy = -r; dy <= r; ++dy) {
-    int16_t py = cy + dy;
-    if (py < 0 || py >= _h) continue;
-    int32_t dx = (int32_t)sqrtf((float)(r2 - (int32_t)dy * dy));
-    drawHLine(cx - dx, py, 2 * dx + 1, color);
+  // Integer midpoint circle algorithm: zero FPU sqrtf, each row drawn once
+  int16_t x = r;
+  int16_t y = 0;
+  int16_t err = 1 - x;
+  drawHLine(cx - x, cy, 2 * x + 1, color);
+  while (x > y) {
+    y++;
+    if (err < 0) {
+      err += 2 * y + 1;
+    } else {
+      drawHLine(cx - y + 1, cy + x, 2 * (y - 1) + 1, color);
+      drawHLine(cx - y + 1, cy - x, 2 * (y - 1) + 1, color);
+      x--;
+      err += 2 * (y - x) + 1;
+    }
+    if (x >= y) {
+      drawHLine(cx - x, cy + y, 2 * x + 1, color);
+      drawHLine(cx - x, cy - y, 2 * x + 1, color);
+    }
   }
 }
 
 void GfxCanvas::drawCircle(int16_t cx, int16_t cy, int16_t r, uint16_t color) {
   if (r < 0) return;
+  if (cy + r < _win_y || cy - r >= _win_y + _win_h) return;
   int16_t f = 1 - r;
   int16_t ddF_x = 1;
   int16_t ddF_y = -2 * r;
@@ -257,6 +221,7 @@ void GfxCanvas::drawCircle(int16_t cx, int16_t cy, int16_t r, uint16_t color) {
 
 void GfxCanvas::fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
   if (w <= 0 || h <= 0) return;
+  if (y + h <= _win_y || y >= _win_y + _win_h) return;
   if (r <= 0) {
     fillRect(x, y, w, h, color);
     return;
@@ -270,7 +235,7 @@ void GfxCanvas::fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_
 
   int32_t r2 = (int32_t)r * r;
   for (int16_t dy = 0; dy <= r; ++dy) {
-    int16_t dx = (int16_t)sqrtf((float)(r2 - (int32_t)dy * dy));
+    int16_t dx = (int16_t)isqrt32(r2 - (int32_t)dy * dy);
     drawHLine(x + r - dx, y + r - dy, dx, color);
     drawHLine(x + w - r, y + r - dy, dx, color);
     drawHLine(x + r - dx, y + h - 1 - r + dy, dx, color);
@@ -280,6 +245,7 @@ void GfxCanvas::fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_
 
 void GfxCanvas::drawRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
   if (w <= 0 || h <= 0) return;
+  if (y + h <= _win_y || y >= _win_y + _win_h) return;
   int16_t max_r = (w < h ? w : h) / 2;
   if (r > max_r) r = max_r;
   drawHLine(x + r, y, w - 2 * r, color);
@@ -311,18 +277,23 @@ void GfxCanvas::drawRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_
 
 void GfxCanvas::drawRing(int16_t cx, int16_t cy, int16_t r_outer, int16_t r_inner, uint16_t color) {
   if (r_outer <= 0 || r_outer <= r_inner) return;
+  int16_t win_y1 = _win_y + _win_h;
+  int16_t dy0 = _win_y - cy;
+  int16_t dy1 = win_y1 - 1 - cy;
+  if (dy0 < -r_outer) dy0 = -r_outer;
+  if (dy1 > r_outer) dy1 = r_outer;
+  if (dy0 > dy1) return;
   int32_t r_out2 = (int32_t)r_outer * r_outer;
   int32_t r_in2 = (r_inner > 0) ? (int32_t)r_inner * r_inner : 0;
 
-  for (int16_t dy = -r_outer; dy <= r_outer; ++dy) {
+  for (int16_t dy = dy0; dy <= dy1; ++dy) {
     int16_t py = cy + dy;
-    if (py < 0 || py >= _h) continue;
     int32_t dy2 = (int32_t)dy * dy;
-    int16_t dx_out = (int16_t)sqrtf((float)(r_out2 - dy2));
+    int16_t dx_out = (int16_t)isqrt32(r_out2 - dy2);
     if (dy2 >= r_in2) {
       drawHLine(cx - dx_out, py, 2 * dx_out + 1, color);
     } else {
-      int16_t dx_in = (int16_t)sqrtf((float)(r_in2 - dy2));
+      int16_t dx_in = (int16_t)isqrt32(r_in2 - dy2);
       int16_t span = dx_out - dx_in + 1;
       if (span > 0) {
         drawHLine(cx - dx_out, py, span, color);
@@ -334,32 +305,98 @@ void GfxCanvas::drawRing(int16_t cx, int16_t cy, int16_t r_outer, int16_t r_inne
 
 void GfxCanvas::drawArc(int16_t cx, int16_t cy, int16_t r_outer, int16_t r_inner,
                         float start_deg, float end_deg, uint16_t color) {
-  if (end_deg <= start_deg || r_outer <= r_inner) return;
-  if ((end_deg - start_deg) >= 359.9f) {
+  if (!_buf || end_deg <= start_deg || r_outer <= r_inner) return;
+  int16_t win_y1 = _win_y + _win_h;
+  if (cy + r_outer < _win_y || cy - r_outer >= win_y1) return;
+  float sweep = end_deg - start_deg;
+  if (sweep >= 359.9f) {
     drawRing(cx, cy, r_outer, r_inner, color);
     return;
   }
 
+  constexpr float DEG_TO_RAD_F = 0.0174532925f;
+  float s_rad = start_deg * DEG_TO_RAD_F;
+  float e_rad = end_deg * DEG_TO_RAD_F;
+  int32_t sx = (int32_t)lroundf(sinf(s_rad) * 1024.0f);
+  int32_t sy = (int32_t)lroundf(-cosf(s_rad) * 1024.0f);
+  int32_t ex = (int32_t)lroundf(sinf(e_rad) * 1024.0f);
+  int32_t ey = (int32_t)lroundf(-cosf(e_rad) * 1024.0f);
+  bool wide = (sweep > 180.0f);
+
+  int32_t r_out2 = (int32_t)r_outer * r_outer;
+  int32_t r_in2 = (r_inner > 0) ? (int32_t)r_inner * r_inner : 0;
+  int16_t min_dx = (int16_t)(_win_x - cx);
+  int16_t max_dx = (int16_t)(_win_x + _win_w - 1 - cx);
+  int16_t base_x = (int16_t)(cx - _win_x);
+  int16_t dy0 = _win_y - cy;
+  int16_t dy1 = win_y1 - 1 - cy;
+  if (dy0 < -r_outer) dy0 = -r_outer;
+  if (dy1 > r_outer) dy1 = r_outer;
+
+  for (int16_t dy = dy0; dy <= dy1; ++dy) {
+    int16_t py = cy + dy;
+    int32_t dy2 = (int32_t)dy * dy;
+    int16_t dx_out = (int16_t)isqrt32(r_out2 - dy2);
+    uint16_t *row_base = _buf + (size_t)(py - _win_y) * (size_t)_win_w;
+
+    int16_t spans[2][2];
+    int n_spans = 0;
+    if (dy2 >= r_in2) {
+      spans[0][0] = -dx_out;
+      spans[0][1] = dx_out;
+      n_spans = 1;
+    } else {
+      int16_t dx_in = (int16_t)isqrt32(r_in2 - dy2);
+      spans[0][0] = -dx_out;
+      spans[0][1] = -dx_in;
+      spans[1][0] = dx_in;
+      spans[1][1] = dx_out;
+      n_spans = 2;
+    }
+
+    int32_t base_cs = sx * dy;
+    int32_t base_ce = ex * dy;
+    for (int s = 0; s < n_spans; ++s) {
+      int16_t xL = spans[s][0];
+      int16_t xR = spans[s][1];
+      if (xL < min_dx) xL = min_dx;
+      if (xR > max_dx) xR = max_dx;
+      if (xL > xR) continue;
+      int32_t cs = base_cs - sy * xL;
+      int32_t ce = base_ce - ey * xL;
+      if (wide) {
+        for (int16_t dx = xL; dx <= xR; ++dx) {
+          if (cs >= 0 || ce <= 0) row_base[base_x + dx] = color;
+          cs -= sy;
+          ce -= ey;
+        }
+      } else {
+        for (int16_t dx = xL; dx <= xR; ++dx) {
+          if (cs >= 0 && ce <= 0) row_base[base_x + dx] = color;
+          cs -= sy;
+          ce -= ey;
+        }
+      }
+    }
+  }
+
   float r_mid = (float)(r_outer + r_inner) * 0.5f;
   int16_t cap_r = (r_outer - r_inner) / 2;
-  if (cap_r < 1) cap_r = 1;
-  float step_deg = (float)cap_r * 0.25f;
-  if (step_deg < 0.8f) step_deg = 0.8f;
-
-  constexpr float DEG_TO_RAD_F = 0.0174532925f;
-  for (float deg = start_deg; deg <= end_deg; deg += step_deg) {
-    float rad = deg * DEG_TO_RAD_F;
-    int16_t px = cx + (int16_t)roundf(sinf(rad) * r_mid);
-    int16_t py = cy - (int16_t)roundf(cosf(rad) * r_mid);
-    fillCircle(px, py, cap_r, color);
+  if (cap_r >= 1) {
+    fillCircle(cx + (int16_t)lroundf(sinf(s_rad) * r_mid),
+               cy - (int16_t)lroundf(cosf(s_rad) * r_mid),
+               cap_r, color);
+    fillCircle(cx + (int16_t)lroundf(sinf(e_rad) * r_mid),
+               cy - (int16_t)lroundf(cosf(e_rad) * r_mid),
+               cap_r, color);
   }
-  float end_rad = end_deg * DEG_TO_RAD_F;
-  fillCircle(cx + (int16_t)roundf(sinf(end_rad) * r_mid),
-             cy - (int16_t)roundf(cosf(end_rad) * r_mid),
-             cap_r, color);
 }
 
 void GfxCanvas::drawThickLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t thickness, uint16_t color) {
+  int16_t r_cull = (thickness <= 1) ? 0 : ((thickness / 2) < 1 ? 1 : (thickness / 2));
+  int16_t min_y = (y0 < y1) ? y0 : y1;
+  int16_t max_y = (y0 > y1) ? y0 : y1;
+  if (max_y + r_cull < _win_y || min_y - r_cull >= _win_y + _win_h) return;
   if (thickness <= 1) {
     int16_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
     int16_t dy = (y1 >= y0) ? -(y1 - y0) : -(y0 - y1);
@@ -386,21 +423,68 @@ void GfxCanvas::drawThickLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, in
     fillCircle(x0, y0, r, color);
     return;
   }
-  for (int16_t i = 0; i <= steps; ++i) {
+  int16_t step = (r >= 4) ? (r / 2) : 1;
+  for (int16_t i = 0; i < steps; i += step) {
     int16_t px = (int16_t)(x0 + ((int32_t)dx * i) / steps);
     int16_t py = (int16_t)(y0 + ((int32_t)dy * i) / steps);
     fillCircle(px, py, r, color);
   }
+  fillCircle(x1, y1, r, color);
 }
 
-static const uint8_t *lookupGlyphBitmap(uint16_t cp) {
-  if (cp >= 0x0410 && cp <= 0x042F) return FONT5X7_CYR[cp - 0x0410];
-  if (cp >= 0x0430 && cp <= 0x044F) return FONT5X7_CYR[cp - 0x0430];
-  if (cp == 0x0401 || cp == 0x0451) return FONT5X7_CYR[32];
-  if (cp >= '0' && cp <= '9') return FONT5X7_DIGITS[cp - '0'];
-  if (cp >= 'A' && cp <= 'Z') return FONT5X7_LATIN[cp - 'A'];
-  if (cp >= 'a' && cp <= 'z') return FONT5X7_LATIN[cp - 'a'];
-  return lookupSymbolGlyph(cp);
+static void drawAaGlyphClipped(uint16_t *buf, int16_t win_x, int16_t win_y, int16_t win_w, int16_t win_h,
+                               int16_t x, int16_t y, const AaFont &f, const AaGlyph &g,
+                               int16_t clip_x0, int16_t clip_x1, uint16_t color) {
+  if (!buf || g.w == 0 || g.h == 0) return;
+  int16_t gx0 = x + g.x_off;
+  int16_t gy0 = y + g.y_off;
+  int16_t gx1 = gx0 + g.w;
+  int16_t gy1 = gy0 + g.h;
+  if (clip_x0 < win_x) clip_x0 = win_x;
+  int16_t win_x1 = win_x + win_w;
+  if (clip_x1 > win_x1) clip_x1 = win_x1;
+  int16_t dx0 = (gx0 > clip_x0) ? gx0 : clip_x0;
+  int16_t dx1 = (gx1 < clip_x1) ? gx1 : clip_x1;
+  int16_t dy0 = (gy0 > win_y) ? gy0 : win_y;
+  int16_t win_y1 = win_y + win_h;
+  int16_t dy1 = (gy1 < win_y1) ? gy1 : win_y1;
+  if (dx0 >= dx1 || dy0 >= dy1) return;
+
+  uint16_t fg = __builtin_bswap16(color);
+  uint16_t fr = (fg >> 11) & 0x1F;
+  uint16_t fg_c = (fg >> 5) & 0x3F;
+  uint16_t fb = fg & 0x1F;
+
+  uint32_t row_bytes = ((uint32_t)g.w + 1u) >> 1;
+  const uint8_t *base = f.alpha4 + g.offset;
+  int16_t sx0 = dx0 - gx0;
+  int16_t sx1 = dx1 - gx0;
+  int16_t x_off = gx0 - win_x;
+
+  for (int16_t py = dy0; py < dy1; ++py) {
+    const uint8_t *srow = base + (uint32_t)(py - gy0) * row_bytes;
+    uint16_t *drow_base = buf + (size_t)(py - win_y) * (size_t)win_w;
+    for (int16_t sx = sx0; sx < sx1; ++sx) {
+      uint8_t byte = srow[sx >> 1];
+      uint8_t a = (sx & 1) ? (byte & 0x0F) : (byte >> 4);
+      if (a == 0) continue;
+      int16_t dx = x_off + sx;
+      if (a == 15) {
+        drow_base[dx] = color;
+      } else {
+        uint16_t bg = __builtin_bswap16(drow_base[dx]);
+        uint16_t a16 = (uint16_t)(a + (a >> 3)); // 1..15 -> 1..16
+        uint16_t inv16 = (uint16_t)(16u - a16);
+        uint16_t br = (bg >> 11) & 0x1F;
+        uint16_t bg_c = (bg >> 5) & 0x3F;
+        uint16_t bb = bg & 0x1F;
+        uint16_t r = (uint16_t)((fr * a16 + br * inv16 + 8u) >> 4);
+        uint16_t gc = (uint16_t)((fg_c * a16 + bg_c * inv16 + 8u) >> 4);
+        uint16_t b = (uint16_t)((fb * a16 + bb * inv16 + 8u) >> 4);
+        drow_base[dx] = __builtin_bswap16((uint16_t)((r << 11) | (gc << 5) | b));
+      }
+    }
+  }
 }
 
 static void swapI16(int16_t &a, int16_t &b) {
@@ -416,7 +500,10 @@ void GfxCanvas::fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int
   if (y0 == y2) return;
 
   int32_t total_h = y2 - y0;
-  for (int16_t y = y0; y <= y2; ++y) {
+  int16_t win_y1 = _win_y + _win_h - 1;
+  int16_t ys = (y0 > _win_y) ? y0 : _win_y;
+  int16_t ye = (y2 < win_y1) ? y2 : win_y1;
+  for (int16_t y = ys; y <= ye; ++y) {
     bool second_half = (y > y1) || (y1 == y0);
     int32_t seg_h = second_half ? (y2 - y1) : (y1 - y0);
     if (seg_h == 0) continue;
@@ -432,44 +519,40 @@ void GfxCanvas::fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int
 }
 
 void GfxCanvas::drawCodepoint(int16_t x, int16_t y, uint16_t cp, uint16_t color, uint8_t scale) {
-  const uint8_t *glyph = lookupGlyphBitmap(cp);
-  for (int col = 0; col < 5; ++col) {
-    uint8_t bits = glyph[col];
-    for (int row = 0; row < 7; ++row) {
-      if (bits & (1 << row)) {
-        if (scale == 1) {
-          setPixel(x + col, y + row, color);
-        } else {
-          fillRect(x + col * scale, y + row * scale, scale, scale, color);
-        }
-      }
-    }
-  }
+  const AaFont &f = selectAaFont(scale);
+  if (y + (int16_t)f.line_h + 4 <= _win_y || y - 4 >= _win_y + _win_h) return;
+  const AaGlyph *g = findAaGlyph(f, cp);
+  drawAaGlyphClipped(_buf, _win_x, _win_y, _win_w, _win_h, x, y, f, *g, _win_x, _win_x + _win_w, color);
 }
 
 int16_t GfxCanvas::measureTextWidth(const char *str, uint8_t scale) const {
   if (!str || !*str || scale == 0) return 0;
-  int len = 0;
+  const AaFont &f = selectAaFont(scale);
+  int32_t w = 0;
   const char *p = str;
   while (*p) {
-    decodeUtf8(p);
-    len++;
+    uint16_t cp = decodeUtf8(p);
+    w += findAaGlyph(f, cp)->adv;
   }
-  if (len == 0) return 0;
-  return (int16_t)((len * 6 - 1) * scale);
+  return (int16_t)w;
 }
 
 void GfxCanvas::drawText(int16_t x, int16_t y, const char *str, uint16_t color, uint8_t scale) {
-  if (!str) return;
-  int16_t step = 6 * scale;
+  if (!str || !_buf || scale == 0) return;
+  const AaFont &f = selectAaFont(scale);
+  if (y + (int16_t)f.line_h + 4 <= _win_y || y - 4 >= _win_y + _win_h) return;
   while (*str) {
     uint16_t cp = decodeUtf8(str);
-    drawCodepoint(x, y, cp, color, scale);
-    x += step;
+    const AaGlyph *g = findAaGlyph(f, cp);
+    drawAaGlyphClipped(_buf, _win_x, _win_y, _win_w, _win_h, x, y, f, *g, _win_x, _win_x + _win_w, color);
+    x += g->adv;
   }
 }
 
 void GfxCanvas::drawTextCentered(int16_t cx, int16_t y, const char *str, uint16_t color, uint8_t scale) {
+  if (!str || !*str || !_buf || scale == 0) return;
+  const AaFont &f = selectAaFont(scale);
+  if (y + (int16_t)f.line_h + 4 <= _win_y || y - 4 >= _win_y + _win_h) return;
   int16_t text_w = measureTextWidth(str, scale);
   if (text_w <= 0) return;
   drawText(cx - text_w / 2, y, str, color, scale);
@@ -477,47 +560,27 @@ void GfxCanvas::drawTextCentered(int16_t cx, int16_t y, const char *str, uint16_
 
 void GfxCanvas::drawTextClipped(int16_t x, int16_t y, int16_t clip_x0, int16_t clip_x1,
                                 const char *str, uint16_t color, uint8_t scale) {
-  if (!str || clip_x1 <= clip_x0 || scale == 0) return;
-  int16_t step = 6 * scale;
-  int16_t glyph_w = 5 * scale;
+  if (!str || !_buf || clip_x1 <= clip_x0 || scale == 0) return;
+  const AaFont &f = selectAaFont(scale);
+  if (y + (int16_t)f.line_h + 4 <= _win_y || y - 4 >= _win_y + _win_h) return;
   while (*str) {
     uint16_t cp = decodeUtf8(str);
-    if (x + glyph_w > clip_x0 && x < clip_x1) {
-      const uint8_t *glyph = lookupGlyphBitmap(cp);
-      for (int col = 0; col < 5; ++col) {
-        int16_t px0 = x + col * scale;
-        int16_t px1 = px0 + scale;
-        if (px1 <= clip_x0 || px0 >= clip_x1) continue;
-        if (px0 < clip_x0) px0 = clip_x0;
-        if (px1 > clip_x1) px1 = clip_x1;
-        int16_t pw = px1 - px0;
-        uint8_t bits = glyph[col];
-        for (int row = 0; row < 7; ++row) {
-          if (bits & (1 << row)) {
-            if (pw == 1 && scale == 1) {
-              setPixel(px0, y + row, color);
-            } else {
-              fillRect(px0, y + row * scale, pw, scale, color);
-            }
-          }
-        }
-      }
+    const AaGlyph *g = findAaGlyph(f, cp);
+    if (x + g->x_off + g->w > clip_x0 && x + g->x_off < clip_x1) {
+      drawAaGlyphClipped(_buf, _win_x, _win_y, _win_w, _win_h, x, y, f, *g, clip_x0, clip_x1, color);
     }
-    x += step;
+    x += g->adv;
     if (x >= clip_x1) break;
   }
 }
 
 void GfxCanvas::drawTextWrapped(int16_t x, int16_t y, int16_t max_w, uint8_t max_lines,
                                 const char *str, uint16_t color, uint8_t scale) {
-  if (!str || !*str || max_lines == 0 || scale == 0) return;
-  int16_t char_w = 6 * scale;
-  int16_t line_h = 9 * scale;
-  int max_chars = (max_w + scale) / char_w;
-  if (max_chars < 4) max_chars = 4;
-  if (max_chars > 64) max_chars = 64;
-
-  uint16_t line_cp[64];
+  if (!str || !*str || !_buf || max_lines == 0 || scale == 0) return;
+  const AaFont &f = selectAaFont(scale);
+  int16_t line_h = (int16_t)(f.line_h + 3);
+  if (y + (int16_t)max_lines * line_h + 4 <= _win_y || y - 4 >= _win_y + _win_h) return;
+  uint16_t line_cp[96];
   const char *p = str;
 
   for (uint8_t line = 0; line < max_lines && *p; ++line) {
@@ -525,26 +588,34 @@ void GfxCanvas::drawTextWrapped(int16_t x, int16_t y, int16_t max_w, uint8_t max
     if (!*p) break;
 
     int len = 0;
+    int32_t cur_w = 0;
     int last_space = -1;
     const char *after_space = nullptr;
     bool hit_eol = false;
 
-    while (*p && len < max_chars) {
+    while (*p && len < 96) {
+      const char *prev_p = p;
       uint16_t cp = decodeUtf8(p);
       if (cp == '\n') {
         hit_eol = true;
         break;
       }
       if (cp == '\r') continue;
+      uint8_t adv = findAaGlyph(f, cp)->adv;
+      if (len > 0 && cur_w + adv > max_w) {
+        p = prev_p;
+        break;
+      }
       if (cp == ' ') {
         last_space = len;
         after_space = p;
       }
       line_cp[len++] = cp;
+      cur_w += adv;
     }
 
     int draw_len = len;
-    if (!hit_eol && *p && len == max_chars && last_space > 0) {
+    if (!hit_eol && *p && last_space > 0) {
       draw_len = last_space;
       p = after_space;
     }
@@ -557,8 +628,11 @@ void GfxCanvas::drawTextWrapped(int16_t x, int16_t y, int16_t max_w, uint8_t max
       line_cp[dots_start + 2] = '.';
     }
 
+    int16_t cx = x;
     for (int i = 0; i < draw_len; ++i) {
-      drawCodepoint(x + i * char_w, y, line_cp[i], color, scale);
+      const AaGlyph *g = findAaGlyph(f, line_cp[i]);
+      drawAaGlyphClipped(_buf, _win_x, _win_y, _win_w, _win_h, cx, y, f, *g, _win_x, x + max_w + 4, color);
+      cx += g->adv;
     }
     y += line_h;
   }

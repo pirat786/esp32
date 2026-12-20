@@ -12,6 +12,17 @@
 static GfxCanvas *g_canvas = nullptr;
 static AppUI g_app;
 
+struct StripRenderCtx {
+  RenderPlan plan;
+  uint32_t now;
+};
+
+static void stripDrawTrampoline(uint16_t *buf, int16_t wx, int16_t wy, int16_t ww, int16_t wh, void *ctx_ptr) {
+  StripRenderCtx *ctx = static_cast<StripRenderCtx *>(ctx_ptr);
+  g_canvas->setWindow(buf, wx, wy, ww, wh, true);
+  g_app.drawPlan(*g_canvas, ctx->plan, ctx->now);
+}
+
 static uint32_t g_last_frame_ms = 0;
 static uint32_t g_last_fps_ms = 0;
 static uint32_t g_last_log_ms = 0;
@@ -59,7 +70,7 @@ void setup() {
     }
   }
 
-  g_canvas = new GfxCanvas(bsp_get_draw_buffer(), LCD_WIDTH, LCD_HEIGHT);
+  g_canvas = new GfxCanvas(nullptr, LCD_WIDTH, LCD_HEIGHT);
   g_app.init();
   bsp_time_init_from_str(__TIME__);
   pwr_log_init((uint8_t)esp_reset_reason());
@@ -73,16 +84,16 @@ void setup() {
 
   ble_init();
 
-  Serial.printf("[PM] DFS(40-160MHz) + AutoLightSleep + BLE ModemSleep: %s\n",
+  Serial.printf("[PM] DFS(40-80MHz) + AutoLightSleep + BLE ModemSleep: %s\n",
                 bsp_pm_is_enabled() ? "OK" : "OFF");
 
   uint8_t hh = 0, mm = 0, ss = 0;
   bsp_time_get(hh, mm, ss);
-  Serial.printf("[AMOLED] Boot OK | Rst=%s | SlpIdx=%u | Flash: %u MB | PSRAM: %.2f MB free | Bat: %u mV (%u%%, %s) | Bright: %u%% | Time: %02u:%02u:%02u\n",
+  Serial.printf("[AMOLED] Boot OK | Rst=%s | SlpIdx=%u | Flash: %u MB | SRAM: %u KB free | Bat: %u mV (%u%%, %s) | Bright: %u%% | Time: %02u:%02u:%02u\n",
                 resetReasonStr(esp_reset_reason()),
                 (unsigned)g_app.sleepIdx(),
                 (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
-                (float)ESP.getFreePsram() / (1024.0f * 1024.0f),
+                (unsigned)(ESP.getFreeHeap() / 1024),
                 bsp_batt_get_mv(),
                 bsp_batt_get_percent(),
                 powerStateStr(bsp_batt_get_power_state()),
@@ -150,15 +161,16 @@ void loop() {
 
   g_app.update(dt, now, touch, boot_btn);
   pwr_log_tick(now, g_app.powerModeCode(), ble_is_connected());
-  g_canvas->setBuffer(bsp_get_draw_buffer());
-  int64_t tr0_us = esp_timer_get_time();
-  DirtyBand band = g_app.render(*g_canvas, now);
-  int64_t tr1_us = esp_timer_get_time();
-  if (band.y1 > band.y0) {
-    g_perf_render_us += (uint64_t)(tr1_us - tr0_us);
+  RenderPlan plan = g_app.planRender(*g_canvas, now);
+  if (plan.pass == RenderPass::NONE || plan.rect.empty()) {
+    bsp_display_sync_controls();
+  } else {
+    StripRenderCtx ctx = { plan, now };
+    uint64_t draw_us = bsp_display_render_rect(plan.rect.x0, plan.rect.y0, plan.rect.x1, plan.rect.y1,
+                                               stripDrawTrampoline, &ctx);
+    g_perf_render_us += draw_us;
     g_perf_render_cnt++;
   }
-  bsp_display_present(band.y0, band.y1);
 
   g_fps_frames++;
   if (now - g_last_fps_ms >= 500) {
@@ -212,7 +224,9 @@ void loop() {
   uint32_t target_ms = g_app.recommendedFrameDelayMs(now);
   int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
   if (elapsed_ms < (int64_t)target_ms) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)(target_ms - elapsed_ms)));
+    TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)(target_ms - elapsed_ms));
+    if (wait_ticks == 0) wait_ticks = 1;
+    ulTaskNotifyTake(pdTRUE, wait_ticks);
   } else {
     taskYIELD();
   }

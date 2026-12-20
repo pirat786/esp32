@@ -33,7 +33,6 @@
 static constexpr int STRIPE_LINES = 32; // 466 = 14*32 + 18 (saves 26KB internal DMA RAM for NimBLE)
 static constexpr size_t DMA_BUF_PIXELS = LCD_WIDTH * STRIPE_LINES;
 static constexpr size_t DMA_BUF_BYTES = DMA_BUF_PIXELS * sizeof(uint16_t);
-static constexpr size_t FB_BYTES = (size_t)LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t);
 
 static esp_lcd_panel_io_handle_t io_handle = nullptr;
 static esp_lcd_panel_handle_t panel_handle = nullptr;
@@ -45,15 +44,12 @@ static adc_cali_handle_t cali_handle = nullptr;
 static bool adc_cali_ok = false;
 
 static SemaphoreHandle_t dma_sem = nullptr;
-static SemaphoreHandle_t s_frame_ready_sem = nullptr;
-static SemaphoreHandle_t s_flush_done_sem = nullptr;
 
 static uint16_t *dma_buf[2] = { nullptr, nullptr };
-static uint16_t *frame_buf[2] = { nullptr, nullptr };
-static volatile uint8_t s_front_idx = 0;
-static uint8_t s_back_idx = 1;
-static volatile int16_t s_flush_y0 = 0;
-static volatile int16_t s_flush_y1 = LCD_HEIGHT;
+static DisplayPowerMode s_applied_mode = DisplayPowerMode::ON;
+static bool s_idle_mode_on = false;
+static int16_t s_circ_x0[LCD_HEIGHT];
+static int16_t s_circ_x1[LCD_HEIGHT];
 
 static uint8_t current_brightness = 85;
 static volatile DisplayPowerMode s_disp_mode = DisplayPowerMode::ON;
@@ -64,7 +60,10 @@ static volatile uint32_t s_perf_spi_bytes = 0;
 static bool s_nvs_dirty = false;
 static bool s_prefs_ready = false;
 static uint32_t s_bright_change_ms = 0;
+static bool s_last_night_cap = false;
 static Preferences s_prefs;
+RTC_DATA_ATTR static bool s_rtc_time_valid = false;
+RTC_DATA_ATTR static bool s_rtc_date_valid = false;
 
 #ifdef CONFIG_PM_ENABLE
 static esp_pm_lock_handle_t s_pm_cpu_lock = nullptr;
@@ -74,8 +73,12 @@ static bool s_pm_no_ls_held = false;
 static bool s_pm_active = false;
 #endif
 
-static float s_drain_pph = 0.0f;       // Learned drain rate (%/h), 0 = use brightness baseline
-static bool s_drain_calibrated = false;
+static float s_drain_act_pph = 24.0f;  // Active (screen ON) drain rate (%/h)
+static float s_drain_slp_pph = 3.5f;   // Sleep (PANEL_OFF) drain rate (%/h)
+static bool s_act_cal = false;
+static bool s_slp_cal = false;
+static uint32_t s_est_on_ms = 0;
+static uint32_t s_est_off_ms = 0;
 static bool s_anchor_valid = false;
 static uint8_t s_anchor_pct = 0;
 static uint32_t s_anchor_ms = 0;
@@ -139,7 +142,7 @@ static const sh8601_lcd_init_cmd_t lcd_init_cmds[] = {
   { 0xFE, (uint8_t[]){ 0x00 }, 1, 0 },
   { 0xC4, (uint8_t[]){ 0x80 }, 1, 0 },
   { 0x3A, (uint8_t[]){ 0x55 }, 1, 0 },
-  { 0x35, (uint8_t[]){ 0x00 }, 1, 0 },
+  { 0x34, (uint8_t[]){ 0x00 }, 0, 0 }, // TEOFF (TE pin unused)
   { 0x53, (uint8_t[]){ 0x20 }, 1, 0 },
   { 0x51, (uint8_t[]){ 0xFF }, 1, 0 },
   { 0x36, (uint8_t[]){ 0xC0 }, 1, 0 },
@@ -163,79 +166,88 @@ static bool IRAM_ATTR on_color_trans_done(esp_lcd_panel_io_handle_t panel_io,
   return (hp_woken == pdTRUE);
 }
 
-static void apply_brightness_hw(uint8_t percent) {
+static void send_lcd_cmd0(uint8_t cmd) {
   if (!io_handle) return;
-  uint8_t val = (uint8_t)((uint16_t)percent * 255 / 100);
+  uint32_t lcd_cmd = (0x02UL << 24) | ((uint32_t)cmd << 8);
+  esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, nullptr, 0);
+}
+
+static void apply_brightness_hw_raw(uint8_t val) {
+  if (!io_handle) return;
   uint32_t lcd_cmd = (0x02UL << 24) | (0x51UL << 8);
   esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &val, 1);
 }
 
-static void display_flush_task(void *arg) {
-  (void)arg;
-  DisplayPowerMode applied_mode = DisplayPowerMode::ON;
+static void apply_brightness_hw(uint8_t percent) {
+  uint8_t val = (uint8_t)((uint16_t)percent * 255 / 100);
+  apply_brightness_hw_raw(val);
+}
 
-  while (true) {
-    xSemaphoreTake(s_frame_ready_sem, portMAX_DELAY);
+static bool is_night_cap_active(void) {
+  if (!s_rtc_time_valid) return false;
+  if (s_bright_change_ms != 0 && (millis() - s_bright_change_ms) < 300000UL) {
+    return false;
+  }
+  uint8_t hh = 0, mm = 0, ss = 0;
+  bsp_time_get(hh, mm, ss);
+  return (hh >= 22 || hh < 7);
+}
 
-    DisplayPowerMode req_mode = s_disp_mode;
-    if (s_disp_mode_dirty || req_mode != applied_mode) {
-      s_disp_mode_dirty = false;
-      if (req_mode == DisplayPowerMode::PANEL_OFF && applied_mode != DisplayPowerMode::PANEL_OFF) {
-        apply_brightness_hw(0);
-        esp_lcd_panel_disp_on_off(panel_handle, false);
-        vTaskDelay(pdMS_TO_TICKS(10));
-        uint32_t slpin_cmd = (0x02UL << 24) | (0x10UL << 8);
-        esp_lcd_panel_io_tx_param(io_handle, slpin_cmd, nullptr, 0);
-        vTaskDelay(pdMS_TO_TICKS(5));
-      } else if (req_mode != DisplayPowerMode::PANEL_OFF && applied_mode == DisplayPowerMode::PANEL_OFF) {
-        uint32_t slpout_cmd = (0x02UL << 24) | (0x11UL << 8);
-        esp_lcd_panel_io_tx_param(io_handle, slpout_cmd, nullptr, 0);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        esp_lcd_panel_disp_on_off(panel_handle, true);
-        s_brightness_dirty = true;
-      } else if (req_mode != applied_mode) {
-        s_brightness_dirty = true;
+static uint8_t compute_active_brightness(void) {
+  uint8_t br = current_brightness;
+  if (is_night_cap_active() && br > 25) {
+    br = 25;
+  }
+  if (s_idle_dim) {
+    br = (uint8_t)(br / 2);
+    if (br < 8) br = 8;
+  }
+  return br;
+}
+
+static void apply_display_controls_if_needed(void) {
+  DisplayPowerMode req_mode = s_disp_mode;
+  if (s_disp_mode_dirty || req_mode != s_applied_mode) {
+    s_disp_mode_dirty = false;
+    if (req_mode == DisplayPowerMode::PANEL_OFF && s_applied_mode != DisplayPowerMode::PANEL_OFF) {
+      apply_brightness_hw_raw(0);
+      esp_lcd_panel_disp_on_off(panel_handle, false);
+      vTaskDelay(pdMS_TO_TICKS(10));
+      send_lcd_cmd0(0x10); // SLPIN
+      vTaskDelay(pdMS_TO_TICKS(5));
+      s_idle_mode_on = false;
+    } else if (req_mode != DisplayPowerMode::PANEL_OFF && s_applied_mode == DisplayPowerMode::PANEL_OFF) {
+      send_lcd_cmd0(0x11); // SLPOUT
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (req_mode == DisplayPowerMode::AOD_DIM) {
+        send_lcd_cmd0(0x39); // CO5300 IDMON (8-color low-power AOD)
+        s_idle_mode_on = true;
+      } else {
+        send_lcd_cmd0(0x38); // CO5300 IDMOFF
+        s_idle_mode_on = false;
       }
-      applied_mode = req_mode;
+      esp_lcd_panel_disp_on_off(panel_handle, true);
+      s_brightness_dirty = true;
+    } else if (req_mode != s_applied_mode) {
+      if (req_mode == DisplayPowerMode::AOD_DIM && !s_idle_mode_on) {
+        send_lcd_cmd0(0x39); // IDMON
+        s_idle_mode_on = true;
+      } else if (req_mode == DisplayPowerMode::ON && s_idle_mode_on) {
+        send_lcd_cmd0(0x38); // IDMOFF
+        s_idle_mode_on = false;
+      }
+      s_brightness_dirty = true;
     }
+    s_applied_mode = req_mode;
+  }
 
-    if (applied_mode != DisplayPowerMode::PANEL_OFF) {
-      if (s_brightness_dirty) {
-        s_brightness_dirty = false;
-        uint8_t target_br = (applied_mode == DisplayPowerMode::AOD_DIM) ? 8
-                          : s_idle_dim ? (uint8_t)((current_brightness / 2 < 10) ? 10 : (current_brightness / 2))
-                                       : current_brightness;
-        apply_brightness_hw(target_br);
-      }
-
-      int16_t y0 = s_flush_y0;
-      int16_t y1 = s_flush_y1;
-      if (y1 > y0) {
-        uint16_t *src = frame_buf[s_front_idx];
-        int buf_idx = 0;
-        for (int y = y0; y < y1; y += STRIPE_LINES) {
-          int h = (y + STRIPE_LINES <= y1) ? STRIPE_LINES : (y1 - y);
-          xSemaphoreTake(dma_sem, portMAX_DELAY);
-          uint16_t *dst = dma_buf[buf_idx];
-          memcpy(dst, src + (size_t)y * LCD_WIDTH, (size_t)LCD_WIDTH * h * sizeof(uint16_t));
-          esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_WIDTH, y + h, dst);
-          if (err == ESP_OK) {
-            s_perf_spi_bytes += (uint32_t)LCD_WIDTH * (uint32_t)h * sizeof(uint16_t);
-            buf_idx ^= 1;
-          } else {
-            xSemaphoreGive(dma_sem);
-          }
-        }
-
-        // Wait for both ping-pong DMA buffers so the SPI bus is idle before next frame.
-        xSemaphoreTake(dma_sem, portMAX_DELAY);
-        xSemaphoreTake(dma_sem, portMAX_DELAY);
-        xSemaphoreGive(dma_sem);
-        xSemaphoreGive(dma_sem);
-      }
+  if (s_applied_mode != DisplayPowerMode::PANEL_OFF && s_brightness_dirty) {
+    s_brightness_dirty = false;
+    if (s_applied_mode == DisplayPowerMode::AOD_DIM) {
+      apply_brightness_hw_raw(8); // ~3% ultra-low AOD brightness
+    } else {
+      apply_brightness_hw(compute_active_brightness());
     }
-
-    xSemaphoreGive(s_flush_done_sem);
   }
 }
 
@@ -443,22 +455,34 @@ static void init_gpio_and_adc(void) {
 
 static bool init_display(void) {
   dma_sem = xSemaphoreCreateCounting(2, 2);
-  s_frame_ready_sem = xSemaphoreCreateBinary();
-  s_flush_done_sem = xSemaphoreCreateBinary();
-  if (!dma_sem || !s_frame_ready_sem || !s_flush_done_sem) {
+  if (!dma_sem) {
     return false;
   }
-  xSemaphoreGive(s_flush_done_sem);
 
   dma_buf[0] = (uint16_t *)heap_caps_malloc(DMA_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   dma_buf[1] = (uint16_t *)heap_caps_malloc(DMA_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  frame_buf[0] = (uint16_t *)heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM);
-  frame_buf[1] = (uint16_t *)heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM);
-  if (!dma_buf[0] || !dma_buf[1] || !frame_buf[0] || !frame_buf[1]) {
+  if (!dma_buf[0] || !dma_buf[1]) {
     return false;
   }
-  memset(frame_buf[0], 0, FB_BYTES);
-  memset(frame_buf[1], 0, FB_BYTES);
+
+  // Precompute visible horizontal bounds for round 466x466 AMOLED (r=234, even-aligned)
+  for (int y = 0; y < LCD_HEIGHT; ++y) {
+    int32_t dy = y - 233;
+    int32_t rem = 234 * 234 - dy * dy;
+    if (rem <= 0) {
+      s_circ_x0[y] = LCD_WIDTH / 2;
+      s_circ_x1[y] = LCD_WIDTH / 2;
+    } else {
+      int32_t dx = (int32_t)sqrtf((float)rem);
+      int16_t lx = (int16_t)(233 - dx);
+      int16_t rx = (int16_t)(233 + dx + 1);
+      if (lx < 0) lx = 0;
+      if (rx > LCD_WIDTH) rx = LCD_WIDTH;
+      s_circ_x0[y] = (int16_t)(lx & ~1);
+      s_circ_x1[y] = (int16_t)((rx + 1) & ~1);
+      if (s_circ_x1[y] > LCD_WIDTH) s_circ_x1[y] = LCD_WIDTH;
+    }
+  }
 
   spi_bus_config_t buscfg = {};
   buscfg.sclk_io_num = LCD_SCK_PIN;
@@ -516,15 +540,18 @@ static bool init_display(void) {
     if (saved > 100) saved = 100;
     current_brightness = saved;
 
-    uint8_t saved_pph = s_prefs.getUChar("bat_pph2", 0);
-    if (saved_pph >= 3 && saved_pph <= 150) {
-      s_drain_pph = (float)saved_pph;
-      s_drain_calibrated = true;
+    uint8_t saved_act = s_prefs.getUChar("bat_act", 0);
+    if (saved_act >= 8 && saved_act <= 90) {
+      s_drain_act_pph = (float)saved_act;
+      s_act_cal = true;
+    }
+    uint8_t saved_slp = s_prefs.getUChar("bat_slp", 0);
+    if (saved_slp >= 2 && saved_slp <= 100) {
+      s_drain_slp_pph = (float)saved_slp * 0.25f;
+      s_slp_cal = true;
     }
   }
   apply_brightness_hw(current_brightness);
-
-  xTaskCreatePinnedToCore(display_flush_task, "disp_flush", 4096, nullptr, 5, nullptr, 0);
   return true;
 }
 
@@ -536,7 +563,7 @@ bool bsp_init(void) {
   if (!init_display()) {
     return false;
   }
-  // Prime initial filtered battery reading and drop default 240->160 MHz to save power
+  // Prime initial filtered battery reading and drop default 240->80 MHz to save power
   bsp_batt_get_mv();
 #ifdef CONFIG_PM_ENABLE
   const gpio_num_t keep_pins[] = {
@@ -549,14 +576,14 @@ bool bsp_init(void) {
   gpio_wakeup_enable(TP_INT_PIN, GPIO_INTR_LOW_LEVEL);
   gpio_wakeup_enable(BOOT_BTN_PIN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "ui_cpu", &s_pm_cpu_lock);
+  esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "ui_cpu", &s_pm_cpu_lock);
   esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "usb_guard", &s_pm_no_ls_lock);
   if (s_pm_no_ls_lock) {
     esp_pm_lock_acquire(s_pm_no_ls_lock);
     s_pm_no_ls_held = true;
   }
   esp_pm_config_t pm_cfg = {};
-  pm_cfg.max_freq_mhz = 160;
+  pm_cfg.max_freq_mhz = 80;
   pm_cfg.min_freq_mhz = 40;
   pm_cfg.light_sleep_enable = true;
   s_pm_active = (esp_pm_configure(&pm_cfg) == ESP_OK);
@@ -569,35 +596,89 @@ bool bsp_init(void) {
   }
 #endif
 #else
-  setCpuFrequencyMhz(160);
+  setCpuFrequencyMhz(80);
 #endif
   return true;
 }
 
-uint16_t *bsp_get_draw_buffer(void) {
-  return frame_buf[s_back_idx];
+void bsp_display_sync_controls(void) {
+  if (!panel_handle || !io_handle) return;
+  apply_display_controls_if_needed();
 }
 
-void bsp_display_present(int16_t y0, int16_t y1) {
-  if (!s_flush_done_sem || !s_frame_ready_sem) return;
-  if (y1 <= y0 && !s_brightness_dirty && !s_disp_mode_dirty) return;
-
-  xSemaphoreTake(s_flush_done_sem, portMAX_DELAY);
-  if (y1 > y0) {
-    if (y0 < 0) y0 = 0;
-    if (y1 > LCD_HEIGHT) y1 = LCD_HEIGHT;
-    y0 &= ~1;
-    y1 = (y1 + 1) & ~1;
-    if (y1 > LCD_HEIGHT) y1 = LCD_HEIGHT;
-    s_flush_y0 = y0;
-    s_flush_y1 = y1;
-    s_front_idx = s_back_idx;
-    s_back_idx ^= 1;
-  } else {
-    s_flush_y0 = 0;
-    s_flush_y1 = 0;
+uint64_t bsp_display_render_rect(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                                 BspStripDrawCb cb, void *ctx) {
+  if (!panel_handle || !io_handle || !dma_sem) return 0;
+  apply_display_controls_if_needed();
+  if (s_applied_mode == DisplayPowerMode::PANEL_OFF || !cb || x1 <= x0 || y1 <= y0) {
+    return 0;
   }
-  xSemaphoreGive(s_frame_ready_sem);
+
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > LCD_WIDTH) x1 = LCD_WIDTH;
+  if (y1 > LCD_HEIGHT) y1 = LCD_HEIGHT;
+  x0 &= ~1;
+  y0 &= ~1;
+  x1 = (x1 + 1) & ~1;
+  y1 = (y1 + 1) & ~1;
+  if (x1 > LCD_WIDTH) x1 = LCD_WIDTH;
+  if (y1 > LCD_HEIGHT) y1 = LCD_HEIGHT;
+  if (x1 <= x0 || y1 <= y0) return 0;
+
+  int req_w = x1 - x0;
+  int max_h = (int)(DMA_BUF_PIXELS / (size_t)req_w);
+  if (max_h > 64) max_h = 64;
+  max_h &= ~1;
+  if (max_h < 2) max_h = 2;
+
+  uint64_t cpu_draw_us = 0;
+  int buf_idx = 0;
+  for (int y = y0; y < y1; ) {
+    int h = (y + max_h <= y1) ? max_h : (y1 - y);
+    int16_t sx0 = LCD_WIDTH;
+    int16_t sx1 = 0;
+    for (int r = y; r < y + h; ++r) {
+      if (s_circ_x0[r] < sx0) sx0 = s_circ_x0[r];
+      if (s_circ_x1[r] > sx1) sx1 = s_circ_x1[r];
+    }
+    if (sx0 < x0) sx0 = x0;
+    if (sx1 > x1) sx1 = x1;
+    sx0 &= ~1;
+    sx1 = (sx1 + 1) & ~1;
+    if (sx1 > LCD_WIDTH) sx1 = LCD_WIDTH;
+    if (sx1 <= sx0) {
+      y += h;
+      continue;
+    }
+    int w = sx1 - sx0;
+    while ((size_t)w * (size_t)h > DMA_BUF_PIXELS && h > 2) {
+      h -= 2;
+    }
+
+    xSemaphoreTake(dma_sem, portMAX_DELAY);
+    uint16_t *dst = dma_buf[buf_idx];
+    int64_t td0 = esp_timer_get_time();
+    memset(dst, 0, (size_t)w * (size_t)h * sizeof(uint16_t));
+    cb(dst, sx0, (int16_t)y, (int16_t)w, (int16_t)h, ctx);
+    cpu_draw_us += (uint64_t)(esp_timer_get_time() - td0);
+
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, sx0, y, sx1, y + h, dst);
+    if (err == ESP_OK) {
+      s_perf_spi_bytes += (uint32_t)w * (uint32_t)h * sizeof(uint16_t);
+      buf_idx ^= 1;
+    } else {
+      xSemaphoreGive(dma_sem);
+    }
+    y += h;
+  }
+
+  // Wait for both ping-pong DMA slots so SPI bus is idle before returning.
+  xSemaphoreTake(dma_sem, portMAX_DELAY);
+  xSemaphoreTake(dma_sem, portMAX_DELAY);
+  xSemaphoreGive(dma_sem);
+  xSemaphoreGive(dma_sem);
+  return cpu_draw_us;
 }
 
 void bsp_set_brightness(uint8_t percent) {
@@ -657,7 +738,7 @@ void bsp_set_low_power_cpu(bool low_power) {
     s_pm_cpu_held = false;
   }
 #else
-  uint32_t target = low_power ? 80 : 160;
+  uint32_t target = low_power ? 40 : 80;
   if (getCpuFrequencyMhz() != target) {
     setCpuFrequencyMhz(target);
   }
@@ -738,17 +819,17 @@ void bsp_pm_dump_diagnostics(void) {
 }
 
 static float effective_drain_pph(void) {
-  float base = 14.0f + ((float)current_brightness / 100.0f) * 16.0f;
-  if (!s_drain_calibrated) return base;
-  float factor = 0.85f + ((float)current_brightness / 100.0f) * 0.30f;
-  float rate = s_drain_pph * factor;
-  if (rate < 3.0f) rate = 3.0f;
-  if (rate > 150.0f) rate = 150.0f;
-  return rate;
+  float act = s_drain_act_pph * (0.75f + 0.50f * ((float)current_brightness / 100.0f));
+  float mixed = 0.12f * act + 0.88f * s_drain_slp_pph;
+  if (mixed < 0.5f) mixed = 0.5f;
+  if (mixed > 90.0f) mixed = 90.0f;
+  return mixed;
 }
 
 static void service_batt_estimator(uint32_t now_ms) {
   if (now_ms - s_last_est_svc_ms < 5000UL) return;
+  uint32_t step_ms = now_ms - s_last_est_svc_ms;
+  if (step_ms > 15000UL) step_ms = 5000UL;
   s_last_est_svc_ms = now_ms;
 
   PowerState ps = bsp_batt_get_power_state();
@@ -756,6 +837,8 @@ static void service_batt_estimator(uint32_t now_ms) {
   if (ps == PowerState::USB_ONLY || ps == PowerState::CHARGING) {
     s_anchor_valid = false;
     s_bat_enter_ms = 0;
+    s_est_on_ms = 0;
+    s_est_off_ms = 0;
     return;
   }
   if (s_bat_enter_ms == 0) {
@@ -767,25 +850,62 @@ static void service_batt_estimator(uint32_t now_ms) {
     s_anchor_valid = true;
     s_anchor_pct = pct;
     s_anchor_ms = now_ms;
+    s_est_on_ms = 0;
+    s_est_off_ms = 0;
     return;
+  }
+  if (s_disp_mode != DisplayPowerMode::PANEL_OFF) {
+    s_est_on_ms += step_ms;
+  } else {
+    s_est_off_ms += step_ms;
   }
   if (pct > s_anchor_pct) {
     s_anchor_pct = pct;
     s_anchor_ms = now_ms;
+    s_est_on_ms = 0;
+    s_est_off_ms = 0;
     return;
   }
-  if ((s_anchor_pct - pct) >= 3 && (now_ms - s_anchor_ms) >= 300000UL) {
-    float inst = (float)(s_anchor_pct - pct) * 3600000.0f / (float)(now_ms - s_anchor_ms);
-    if (inst < 3.0f) inst = 3.0f;
-    if (inst > 150.0f) inst = 150.0f;
-    s_drain_pph = s_drain_calibrated ? (s_drain_pph * 0.65f + inst * 0.35f) : inst;
-    s_drain_calibrated = true;
-    if (s_prefs_ready) {
-      s_prefs.putUChar("bat_pph2", (uint8_t)(s_drain_pph + 0.5f));
-    }
-    if ((s_anchor_pct - pct) >= 3 || (now_ms - s_anchor_ms) >= 900000UL) {
+
+  uint32_t dt = now_ms - s_anchor_ms;
+  uint8_t drop = (uint8_t)(s_anchor_pct - pct);
+  uint32_t tot_m = s_est_on_ms + s_est_off_ms;
+  if (drop >= 2 && tot_m > 0) {
+    float on_frac = (float)s_est_on_ms / (float)tot_m;
+    if (dt >= 600000UL && drop >= 3 && on_frac >= 0.60f) {
+      float inst = (float)drop * 3600000.0f / (float)dt;
+      if (inst < 8.0f) inst = 8.0f;
+      if (inst > 90.0f) inst = 90.0f;
+      s_drain_act_pph = s_act_cal ? (s_drain_act_pph * 0.70f + inst * 0.30f) : inst;
+      s_act_cal = true;
+      if (s_prefs_ready) {
+        s_prefs.putUChar("bat_act", (uint8_t)(s_drain_act_pph + 0.5f));
+      }
       s_anchor_pct = pct;
       s_anchor_ms = now_ms;
+      s_est_on_ms = 0;
+      s_est_off_ms = 0;
+    } else if (dt >= 900000UL && drop >= 2 && on_frac <= 0.20f) {
+      float inst = (float)drop * 3600000.0f / (float)dt;
+      if (inst < 0.5f) inst = 0.5f;
+      if (inst > 25.0f) inst = 25.0f;
+      s_drain_slp_pph = s_slp_cal ? (s_drain_slp_pph * 0.65f + inst * 0.35f) : inst;
+      s_slp_cal = true;
+      if (s_prefs_ready) {
+        uint8_t q = (uint8_t)(s_drain_slp_pph * 4.0f + 0.5f);
+        if (q < 2) q = 2;
+        if (q > 100) q = 100;
+        s_prefs.putUChar("bat_slp", q);
+      }
+      s_anchor_pct = pct;
+      s_anchor_ms = now_ms;
+      s_est_on_ms = 0;
+      s_est_off_ms = 0;
+    } else if (dt >= 1800000UL) {
+      s_anchor_pct = pct;
+      s_anchor_ms = now_ms;
+      s_est_on_ms = 0;
+      s_est_off_ms = 0;
     }
   }
 }
@@ -821,6 +941,11 @@ void bsp_service_persistence(uint32_t now_ms) {
   if (s_nvs_dirty && s_prefs_ready && (now_ms - s_bright_change_ms >= 600)) {
     s_nvs_dirty = false;
     s_prefs.putUChar("bright", current_brightness);
+  }
+  bool night_now = is_night_cap_active();
+  if (night_now != s_last_night_cap) {
+    s_last_night_cap = night_now;
+    s_brightness_dirty = true;
   }
   service_batt_estimator(now_ms);
 }
@@ -1016,6 +1141,14 @@ uint8_t bsp_batt_get_drain_pph(void) {
   return (uint8_t)(effective_drain_pph() + 0.5f);
 }
 
+uint8_t bsp_batt_get_active_drain_pph(void) {
+  return (uint8_t)(s_drain_act_pph + 0.5f);
+}
+
+uint8_t bsp_batt_get_sleep_drain_pph(void) {
+  return (uint8_t)(s_drain_slp_pph + 0.5f);
+}
+
 int8_t bsp_chip_temp_c(void) {
   static uint32_t last_ms = 0;
   static int8_t cached = 0;
@@ -1063,9 +1196,6 @@ void bsp_enter_deep_sleep(void) {
   bsp_led_set(false);
   gpio_set_level(CODEC_NS415_PA_PIN, 0);
   gpio_set_level(CODEC_LDO_EN_PIN, 0);
-  if (s_flush_done_sem) {
-    xSemaphoreTake(s_flush_done_sem, pdMS_TO_TICKS(100));
-  }
   if (panel_handle && io_handle) {
     esp_lcd_panel_disp_on_off(panel_handle, false);
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -1113,9 +1243,6 @@ void bsp_i2c_scan(void) {
   Serial.printf("[I2C] Scan done: %d devices | IMU=%s RTC=%s\n",
                 found, has_imu ? "YES" : "NO", has_rtc ? "YES" : "NO");
 }
-
-RTC_DATA_ATTR static bool s_rtc_time_valid = false;
-RTC_DATA_ATTR static bool s_rtc_date_valid = false;
 
 static void set_rtc_tm(struct tm &t) {
   time_t epoch = mktime(&t);
@@ -1183,6 +1310,10 @@ void bsp_time_get(uint8_t &hh, uint8_t &mm, uint8_t &ss) {
   hh = (uint8_t)t.tm_hour;
   mm = (uint8_t)t.tm_min;
   ss = (uint8_t)t.tm_sec;
+}
+
+bool bsp_time_is_valid(void) {
+  return s_rtc_time_valid;
 }
 
 void bsp_date_set(uint8_t dow, uint8_t day, uint8_t month) {

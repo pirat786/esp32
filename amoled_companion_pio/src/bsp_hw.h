@@ -28,14 +28,18 @@ struct TouchState {
   uint32_t sample_count; // diagnostic count of valid touch samples
 };
 
-/** Initialize display, async Core-0 flush & touch tasks, battery ADC, LED, and BOOT button. */
+/** Strip-render callback drawing [wx, wx+ww) x [wy, wy+wh) into internal DMA buffer. */
+typedef void (*BspStripDrawCb)(uint16_t *buf, int16_t wx, int16_t wy, int16_t ww, int16_t wh, void *ctx);
+
+/** Initialize display, touch task, battery ADC, LED, and BOOT button (no PSRAM framebuffer). */
 bool bsp_init(void);
 
-/** Return pointer to the current back-buffer (466x466 big-endian RGB565 in PSRAM). */
-uint16_t *bsp_get_draw_buffer(void);
+/** Apply pending display power-mode (ON/AOD_DIM/PANEL_OFF) and brightness updates without rendering. */
+void bsp_display_sync_controls(void);
 
-/** Present back-buffer dirty vertical band [y0, y1) to Core-0 QSPI DMA flush task. */
-void bsp_display_present(int16_t y0 = 0, int16_t y1 = 466);
+/** Render dirty 2D rectangle [x0,x1)x[y0,y1) directly in round-clipped SRAM DMA strips; returns CPU draw us. */
+uint64_t bsp_display_render_rect(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                                 BspStripDrawCb cb, void *ctx);
 
 /** Schedule AMOLED panel brightness change (clamped 10..100) + debounced NVS save. */
 void bsp_set_brightness(uint8_t percent);
@@ -58,7 +62,7 @@ uint32_t bsp_perf_take_spi_bytes(void);
 /** Return requested display power mode. */
 DisplayPowerMode bsp_get_display_power(void);
 
-/** Switch CPU frequency between active (160 MHz) and eco sleep (80 MHz), keeping APB at 80 MHz. */
+/** Switch CPU frequency between active (80 MHz) and eco sleep (40 MHz DFS). */
 void bsp_set_low_power_cpu(bool low_power);
 
 /** Return true if kernel ESP-IDF PM (DFS + Auto Light Sleep) configured successfully. */
@@ -118,8 +122,14 @@ bool bsp_batt_is_charging(void);
 /** Return estimated remaining battery runtime in minutes (0 if USB_ONLY or CHARGING). */
 uint16_t bsp_batt_est_minutes(void);
 
-/** Return current estimated/learned battery drain rate in percent per hour. */
+/** Return current estimated/learned mixed battery drain rate in percent per hour. */
 uint8_t bsp_batt_get_drain_pph(void);
+
+/** Return calibrated active (screen ON) drain rate in percent per hour. */
+uint8_t bsp_batt_get_active_drain_pph(void);
+
+/** Return calibrated sleep (PANEL_OFF) drain rate in percent per hour. */
+uint8_t bsp_batt_get_sleep_drain_pph(void);
 
 /** Return cached ESP32-S3 internal chip temperature in Celsius (updated every 5s). */
 int8_t bsp_chip_temp_c(void);
@@ -147,6 +157,9 @@ void bsp_time_set(uint8_t hh, uint8_t mm, uint8_t ss);
 
 /** Read current internal clock time (24h). */
 void bsp_time_get(uint8_t &hh, uint8_t &mm, uint8_t &ss);
+
+/** Return true if wall-clock time has been synced from phone/host. */
+bool bsp_time_is_valid(void);
 
 /** Set calendar date synced from phone (dow 0=Sun..6=Sat, day 1..31, month 0..11). */
 void bsp_date_set(uint8_t dow, uint8_t day, uint8_t month);

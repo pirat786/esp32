@@ -240,6 +240,47 @@ void pwr_log_dump(void) {
   Serial.flush();
 }
 
+void pwr_log_get_summary(PwrLogSummary &out) {
+  memset(&out, 0, sizeof(out));
+  uint8_t start = (s_ring.count == PWRLOG_CAP) ? s_ring.head : 0;
+  uint8_t keep = (s_ring.count > 15) ? 15 : s_ring.count;
+  uint8_t skip = (uint8_t)(s_ring.count - keep);
+
+  uint32_t slp_sum = 0;
+  uint16_t slp_n = 0;
+  uint8_t last_slp = 0;
+  uint16_t wakes = 0;
+  uint16_t discs = 0;
+
+  for (uint8_t i = 0; i < s_ring.count; ++i) {
+    uint8_t idx = (uint8_t)((start + i) % PWRLOG_CAP);
+    const PwrLogEntry &e = s_ring.entries[idx];
+    if (i >= skip && out.sample_count < 15) {
+      out.bat_pct[out.sample_count++] = e.bat_pct;
+    }
+    bool is_boot = (e.flags & 0x08) != 0;
+    if (!is_boot) {
+      slp_sum += e.slp_pct;
+      slp_n++;
+      last_slp = e.slp_pct;
+    }
+    wakes = sat_add_u16(wakes, (uint32_t)e.wake_touch + e.wake_notif + e.wake_other);
+    discs = sat_add_u16(discs, e.ble_disc);
+  }
+
+  // Append current live battery reading as newest sparkline point
+  if (out.sample_count < 16) {
+    out.bat_pct[out.sample_count++] = bsp_batt_get_percent();
+  }
+  wakes = sat_add_u16(wakes, (uint32_t)s_acc_wake_touch + s_acc_wake_notif + s_acc_wake_other);
+  discs = sat_add_u16(discs, s_acc_ble_disc);
+
+  out.avg_slp_pct = (slp_n > 0) ? (uint8_t)(slp_sum / slp_n) : 0;
+  out.last_slp_pct = last_slp;
+  out.total_wakes = wakes;
+  out.total_ble_disc = discs;
+}
+
 void pwr_log_clear(void) {
   memset(&s_ring, 0, sizeof(s_ring));
   s_ring.magic = PWRLOG_MAGIC;

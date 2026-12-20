@@ -14,16 +14,45 @@ enum class ScreenId : uint8_t {
   COUNT = 5
 };
 
-struct DirtyBand {
+struct DirtyRect {
+  int16_t x0;
   int16_t y0;
+  int16_t x1;
   int16_t y1;
+  bool empty() const { return x1 <= x0 || y1 <= y0; }
+};
+
+enum class RenderPass : uint8_t {
+  NONE = 0,
+  AOD,
+  INCOMING_CALL,
+  LOCK_FULL,
+  LOCK_SLIDER,
+  WEATHER_POPUP,
+  NAV_OVERLAY,
+  NOTIF_POPUP,
+  EYES_FULL,
+  EYES_ANIM,
+  TIMER_FULL,
+  MEDIA_FULL,
+  MEDIA_CARD,
+  CLOCK_FULL,
+  CLOCK_TIME_ONLY,
+  SETTINGS_FULL,
+  FALLBACK_EMPTY
+};
+
+struct RenderPlan {
+  RenderPass pass;
+  DirtyRect rect;
 };
 
 class AppUI {
 public:
   bool init();
   void update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool boot_pressed);
-  DirtyBand render(GfxCanvas &canvas, uint32_t now_ms);
+  RenderPlan planRender(const GfxCanvas &canvas, uint32_t now_ms);
+  void drawPlan(GfxCanvas &canvas, const RenderPlan &plan, uint32_t now_ms);
 
   ScreenId currentScreen() const { return _screen; }
   const char *currentScreenName() const;
@@ -107,8 +136,8 @@ private:
   uint8_t _clock_style = 0;       // 0 = Dashboard, 1 = Analog, 2 = Giant stacked
   uint8_t _clock_metric_page = 0; // 0 = Battery & runtime, 1 = System metrics
 
-  // Double-buffer sync & dirty-region tracking
-  int _full_redraw_frames = 2;
+  // Single-buffer sync & dirty-region tracking
+  int _full_redraw_frames = 1;
   int _last_status_min = -1;
   uint8_t _last_status_pct = 255;
   PowerState _last_status_pstate = PowerState::USB_ONLY;
@@ -171,7 +200,7 @@ private:
   bool _last_nav_overlay = false;
   uint32_t _last_notif_count = 0;
 
-  void requestFullRedraw() { _full_redraw_frames = 2; }
+  void requestFullRedraw() { _full_redraw_frames = 1; }
   void requestSingleRedraw() { if (_full_redraw_frames < 1) _full_redraw_frames = 1; }
   bool eyesAnimating() const;
   void switchScreen(int delta);
@@ -193,6 +222,7 @@ private:
   void renderSettings(GfxCanvas &canvas);
   void renderAod(GfxCanvas &canvas);
   void renderLockScreen(GfxCanvas &canvas, uint32_t now_ms);
+  void renderLockSlider(GfxCanvas &canvas);
   void renderIncomingCall(GfxCanvas &canvas, uint32_t now_ms);
   void renderWeatherPopup(GfxCanvas &canvas);
   void renderNavOverlay(GfxCanvas &canvas);

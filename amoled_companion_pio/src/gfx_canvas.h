@@ -34,6 +34,7 @@ public:
   GfxCanvas(uint16_t *buf, int16_t w, int16_t h);
 
   void setBuffer(uint16_t *buf) { _buf = buf; }
+  void setWindow(uint16_t *buf, int16_t wx, int16_t wy, int16_t ww, int16_t wh, bool precleared_zero = false);
   uint16_t *buffer() const { return _buf; }
   int16_t width() const { return _w; }
   int16_t height() const { return _h; }
@@ -87,6 +88,11 @@ private:
   uint16_t *_buf;
   int16_t _w;
   int16_t _h;
+  int16_t _win_x = 0;
+  int16_t _win_y = 0;
+  int16_t _win_w = 0;
+  int16_t _win_h = 0;
+  bool _precleared_zero = false;
 
   void drawHLine(int16_t x, int16_t y, int16_t w, uint16_t color);
   void drawBigDigit(int16_t x, int16_t y, int16_t w, int16_t h, int16_t t, uint8_t digit, uint16_t color);
