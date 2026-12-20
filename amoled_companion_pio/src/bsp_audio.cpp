@@ -19,6 +19,7 @@ static i2c_master_dev_handle_t s_es8311_dev = nullptr;
 static i2s_chan_handle_t s_tx_chan = nullptr;
 static QueueHandle_t s_sound_queue = nullptr;
 static bool s_audio_ready = false;
+static bool s_ldo_gated = false;
 static volatile uint8_t s_vol_level = 2; // 0=OFF, 1=LOW, 2=MED, 3=HIGH
 static volatile bool s_vol_dirty = false;
 static constexpr uint8_t VOL_REGS[4] = { 0x00, 0x90, 0xA8, 0xBC };
@@ -130,7 +131,7 @@ static void es8311_resume(void) {
   es8311_write_reg(0x12, 0x00); // Enable DAC output
 }
 
-static void es7210_power_down(i2c_master_bus_handle_t bus) {
+static void es7210_power_down(i2c_master_bus_handle_t bus, bool quiet = false) {
   if (!bus || i2c_master_probe(bus, 0x40, 10) != ESP_OK) return;
   i2c_device_config_t dev_cfg = {};
   dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
@@ -150,7 +151,9 @@ static void es7210_power_down(i2c_master_bus_handle_t bus) {
     i2c_master_transmit(es7210_dev, buf, 2, 30);
   }
   i2c_master_bus_rm_device(es7210_dev);
-  Serial.println("[AUDIO] ES7210 powered down");
+  if (!quiet) {
+    Serial.println("[AUDIO] ES7210 powered down");
+  }
 }
 
 static void audio_task(void *arg) {
@@ -162,10 +165,19 @@ static void audio_task(void *arg) {
       if (lvl == 0) continue;
       if (lvl > 3) lvl = 3;
 
-      es8311_resume();
-      if (s_vol_dirty) {
-        s_vol_dirty = false;
+      if (s_ldo_gated) {
+        gpio_set_level(CODEC_LDO_EN_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(15));
+        es8311_init_registers();
         es8311_write_reg(0x32, VOL_REGS[lvl]);
+        s_vol_dirty = false;
+        es7210_power_down(bsp_get_i2c_bus(), true);
+      } else {
+        es8311_resume();
+        if (s_vol_dirty) {
+          s_vol_dirty = false;
+          es8311_write_reg(0x32, VOL_REGS[lvl]);
+        }
       }
       i2s_channel_enable(s_tx_chan);
 
@@ -208,6 +220,9 @@ static void audio_task(void *arg) {
       gpio_set_level(CODEC_NS415_PA_PIN, 0);
       i2s_channel_disable(s_tx_chan);
       es8311_standby();
+      if (s_ldo_gated) {
+        gpio_set_level(CODEC_LDO_EN_PIN, 0);
+      }
     }
   }
 }
@@ -275,7 +290,24 @@ bool audio_init(void) {
   }
   i2s_channel_disable(s_tx_chan);
   es8311_standby();
-  es7210_power_down(bus);
+  es7210_power_down(bus, false);
+
+  // Self-test dynamic audio LDO power-gating (verify touch I2C stays alive when GPIO18=0)
+  gpio_set_level(CODEC_LDO_EN_PIN, 0);
+  vTaskDelay(pdMS_TO_TICKS(15));
+  if (i2c_master_probe(bus, TP_I2C_ADDR, 15) == ESP_OK) {
+    s_ldo_gated = true;
+    Serial.println("[AUDIO] Dynamic LDO power-gating: OK");
+  } else {
+    gpio_set_level(CODEC_LDO_EN_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    es8311_init_registers();
+    if (lvl > 0) es8311_write_reg(0x32, VOL_REGS[lvl]);
+    es8311_standby();
+    es7210_power_down(bus, true);
+    s_ldo_gated = false;
+    Serial.println("[AUDIO] LDO kept ON (shared I2C)");
+  }
 
   s_sound_queue = xQueueCreate(4, sizeof(SoundId));
   if (!s_sound_queue) return false;

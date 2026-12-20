@@ -1,6 +1,7 @@
 #include "ble_notify.h"
 #include "bsp_hw.h"
 #include "bsp_audio.h"
+#include "pwr_log.h"
 
 #include <Arduino.h>
 #include <ChronosESP32.h>
@@ -69,6 +70,7 @@ static void onData(uint8_t *data, int len) {
   if (!data || len < 6) return;
   if (data[0] == 0xEA && (data[4] == 0x7E || data[4] == 0x7F)) {
     s_weather_dirty = true;
+    bsp_wake_loop();
   }
 }
 
@@ -145,6 +147,7 @@ static bool isMusicMetaMatch(const BleNotification &n, const char *title, const 
 static void onConnection(bool state) {
   s_connected = state;
   s_conn_changed = true;
+  bsp_wake_loop();
 }
 
 static void onRinger(String caller, bool active) {
@@ -159,10 +162,12 @@ static void onRinger(String caller, bool active) {
     s_call_active = true;
     s_call_started_ms = millis();
     s_wake_event = true;
+    portEXIT_CRITICAL(&s_ble_mux);
+    bsp_wake_loop();
   } else {
     s_call_active = false;
+    portEXIT_CRITICAL(&s_ble_mux);
   }
-  portEXIT_CRITICAL(&s_ble_mux);
 }
 
 static void onConfiguration(Config config, uint32_t a, uint32_t b) {
@@ -188,6 +193,7 @@ static void onConfiguration(Config config, uint32_t a, uint32_t b) {
       s_wake_event = true;
     }
   }
+  bsp_wake_loop();
 }
 
 static void onNotification(Notification n) {
@@ -216,27 +222,32 @@ static void onNotification(Notification n) {
   s_pend[slot].commit_at_ms = now_ms + 450UL;
   s_pend[slot].used = true;
   portEXIT_CRITICAL(&s_ble_mux);
+  bsp_wake_loop();
 }
 
 static uint32_t s_fast_adv_until_ms = 0;
-static bool s_adv_is_fast = true;
+static uint8_t s_adv_mode = 0; // 0=fast (20-40ms), 1=slow (160-240ms), 2=deep idle (500-800ms)
 
-static void applyAdvParams(bool fast, bool restart_now) {
+static void applyAdvParams(uint8_t mode, bool restart_now) {
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   if (!adv) return;
   if (restart_now) {
     adv->stop();
   }
-  if (fast) {
+  if (mode == 0) {
     NimBLEDevice::setPower(6);
     adv->setMinInterval(0x20); // 20 ms
     adv->setMaxInterval(0x40); // 40 ms
-  } else {
+  } else if (mode == 1) {
     NimBLEDevice::setPower(3);
     adv->setMinInterval(0x0100); // 160 ms
     adv->setMaxInterval(0x0180); // 240 ms
+  } else {
+    NimBLEDevice::setPower(3);
+    adv->setMinInterval(0x0320); // 500 ms
+    adv->setMaxInterval(0x0500); // 800 ms
   }
-  s_adv_is_fast = fast;
+  s_adv_mode = mode;
   if (restart_now || !adv->isAdvertising()) {
     adv->start();
   }
@@ -253,14 +264,14 @@ void ble_init(void) {
   s_watch.setDataCallback(onData);
   s_watch.begin();
   s_fast_adv_until_ms = millis() + 30000UL;
-  applyAdvParams(true, true);
+  applyAdvParams(0, true);
   Serial.println("[BLE] Advertising as AMOLED 1.43C (eco-adaptive)");
 }
 
 void ble_restart_advertising(void) {
   if (!s_connected) {
     s_fast_adv_until_ms = millis() + 30000UL;
-    applyAdvParams(true, true);
+    applyAdvParams(0, true);
     if (Serial.availableForWrite() >= 48) {
       Serial.println("[BLE] Advertising restarted");
     }
@@ -272,36 +283,54 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
   static uint32_t last_adv_check_ms = 0;
   static uint32_t sync_nudge_ms = 0;
   static uint32_t eco_conn_ms = 0;
+  static uint32_t panel_off_since_ms = 0;
+  static uint32_t last_conn_upd_ms = 0;
+  static uint8_t conn_eco_tier = 0; // 0=init, 1=active (40-80ms,lat=1), 2=eco (100-150ms,lat=2)
   static bool last_sub = false;
   static uint8_t last_sent_pct = 255;
   static bool last_sent_chg = false;
 
   s_watch.loop();
 
+  bool is_panel_off = (bsp_get_display_power() == DisplayPowerMode::PANEL_OFF);
+  if (is_panel_off) {
+    if (panel_off_since_ms == 0) panel_off_since_ms = now_ms;
+  } else {
+    panel_off_since_ms = 0;
+  }
+  bool deep_idle = is_panel_off && ((now_ms - panel_off_since_ms) >= 60000UL);
+
   if (s_conn_changed) {
     s_conn_changed = false;
     if (!s_connected) {
+      pwr_log_on_ble_disconnect();
       last_sub = false;
       sync_nudge_ms = 0;
       eco_conn_ms = 0;
+      conn_eco_tier = 0;
+      last_conn_upd_ms = 0;
       s_find_phone_active = false;
       s_call_active = false;
       s_fast_adv_until_ms = now_ms + 30000UL;
-      applyAdvParams(true, false);
+      applyAdvParams(0, true);
     } else {
-      NimBLEDevice::setPower(0);
+      NimBLEDevice::setPower(6);
     }
-    if (Serial.availableForWrite() >= 48) {
+    if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
       Serial.printf("[BLE] %s\n", s_connected ? "Connected" : "Disconnected");
     }
   }
 
   if (!s_connected) {
-    if (s_adv_is_fast && (int32_t)(now_ms - s_fast_adv_until_ms) >= 0) {
-      applyAdvParams(false, true);
+    if (s_adv_mode == 0 && (int32_t)(now_ms - s_fast_adv_until_ms) >= 0) {
+      applyAdvParams(deep_idle ? 2 : 1, true);
+    } else if (s_adv_mode == 1 && deep_idle) {
+      applyAdvParams(2, true);
+    } else if (s_adv_mode == 2 && !is_panel_off) {
+      applyAdvParams(1, true);
     } else if (now_ms - last_adv_check_ms >= 5000) {
       last_adv_check_ms = now_ms;
-      applyAdvParams(s_adv_is_fast, false);
+      applyAdvParams(s_adv_mode, false);
     }
   }
 
@@ -309,15 +338,19 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
   bool first_sub = (sub_ready && !last_sub);
   if (first_sub) {
     last_sub = true;
+    conn_eco_tier = 0;
+    last_conn_upd_ms = 0;
     sync_nudge_ms = now_ms + 4500;
     eco_conn_ms = now_ms + 8000;
-    if (Serial.availableForWrite() >= 48) {
+    if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
       Serial.println("[BLE] Chronos subscribed");
     }
   } else if (!sub_ready) {
     last_sub = false;
     sync_nudge_ms = 0;
     eco_conn_ms = 0;
+    conn_eco_tier = 0;
+    last_conn_upd_ms = 0;
     s_find_phone_active = false;
   }
 
@@ -327,10 +360,40 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
     if (srv && srv->getConnectedCount() > 0) {
       std::vector<uint16_t> peers = srv->getPeerDevices();
       for (uint16_t handle : peers) {
-        srv->updateConnParams(handle, 48, 96, 4, 500);
+        srv->updateConnParams(handle, 32, 64, 1, 600);
       }
-      if (Serial.availableForWrite() >= 48) {
-        Serial.println("[BLE] Eco conn params requested (60-120ms, lat=4)");
+      conn_eco_tier = 1;
+      last_conn_upd_ms = now_ms;
+      if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
+        Serial.println("[BLE] Eco conn params requested (40-80ms, lat=1)");
+      }
+    }
+  } else if (sub_ready && conn_eco_tier == 1 && is_panel_off &&
+             (now_ms - panel_off_since_ms) >= 20000UL && (now_ms - last_conn_upd_ms) >= 15000UL) {
+    NimBLEServer *srv = NimBLEDevice::getServer();
+    if (srv && srv->getConnectedCount() > 0) {
+      std::vector<uint16_t> peers = srv->getPeerDevices();
+      for (uint16_t handle : peers) {
+        srv->updateConnParams(handle, 80, 120, 2, 600);
+      }
+      conn_eco_tier = 2;
+      last_conn_upd_ms = now_ms;
+      if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
+        Serial.println("[BLE] Eco conn params (100-150ms, lat=2)");
+      }
+    }
+  } else if (sub_ready && conn_eco_tier == 2 && !is_panel_off &&
+             (now_ms - last_conn_upd_ms) >= 10000UL) {
+    NimBLEServer *srv = NimBLEDevice::getServer();
+    if (srv && srv->getConnectedCount() > 0) {
+      std::vector<uint16_t> peers = srv->getPeerDevices();
+      for (uint16_t handle : peers) {
+        srv->updateConnParams(handle, 32, 64, 1, 600);
+      }
+      conn_eco_tier = 1;
+      last_conn_upd_ms = now_ms;
+      if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
+        Serial.println("[BLE] Active conn params (40-80ms, lat=1)");
       }
     }
   }
@@ -470,6 +533,7 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
   if (s_find_watch_pending) {
     s_find_watch_pending = false;
     s_wake_event = true;
+    bsp_wake_loop();
     audio_play(SoundId::TIMER_ALARM);
   }
 
@@ -529,6 +593,7 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
       cnt = s_notif_count;
       s_wake_event = true;
       portEXIT_CRITICAL(&s_ble_mux);
+      bsp_wake_loop();
       audio_play(SoundId::NOTIFICATION);
       if (Serial.availableForWrite() >= 96) {
         Serial.printf("[BLE] Notif #%lu [%s] %s: %s\n",
@@ -625,6 +690,24 @@ void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging) {
     last_sent_chg = charging;
     s_watch.setBattery(batt_pct, charging);
   }
+}
+
+bool ble_has_pending_work(void) {
+  if (s_conn_changed || s_time_sync_pending || s_weather_dirty || s_music_dirty ||
+      s_nav_dirty || s_find_watch_pending || s_pending_music_cmd != 0 ||
+      s_pending_phone_vol >= 0 || s_pending_find_toggle) {
+    return true;
+  }
+  bool any_pend = false;
+  portENTER_CRITICAL(&s_ble_mux);
+  for (int i = 0; i < 4; ++i) {
+    if (s_pend[i].used) {
+      any_pend = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&s_ble_mux);
+  return any_pend;
 }
 
 bool ble_is_connected(void) {

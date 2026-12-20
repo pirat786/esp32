@@ -2,13 +2,14 @@
 #include "board_config.h"
 #include "ble_notify.h"
 #include "bsp_audio.h"
+#include "pwr_log.h"
 
 #include <Arduino.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static constexpr uint16_t SLEEP_TIMEOUTS[5] = { 0, 15, 30, 60, 15 };
+static constexpr uint16_t SLEEP_TIMEOUTS[5] = { 0, 15, 30, 60, 10 };
 
 static bool hitRect(int16_t x, int16_t y, int16_t rx, int16_t ry, int16_t rw, int16_t rh) {
   return (x >= rx && x < rx + rw && y >= ry && y < ry + rh);
@@ -289,7 +290,26 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
     updateTimer(dt_sec, now_ms, no_touch, false, false, 0, 0);
 
     if (touch.pressed || wake_trigger || _timer_alarm_active) {
+      if (_timer_alarm_active) _last_wake_reason = "ALARM";
+      else if (call_active) _last_wake_reason = "CALL";
+      else if (notif_arrived) _last_wake_reason = "NOTIF";
+      else if (ble_wake) _last_wake_reason = "BLE";
+      else if (chg_started) _last_wake_reason = "CHG";
+      else if (boot_edge) _last_wake_reason = "BOOT";
+      else _last_wake_reason = "TOUCH";
+      if (bsp_usb_connected() && Serial.availableForWrite() >= 48) {
+        Serial.printf("[WAKE] Pwr=%u -> ON reason=%s\n", (unsigned)_power_mode, _last_wake_reason);
+      }
+      pwr_log_on_wake(_last_wake_reason);
       _power_mode = DisplayPowerMode::ON;
+      if (_timer_alarm_active || call_active) {
+        _locked = false;
+      } else {
+        _locked = true;
+      }
+      _lock_drag = false;
+      _lock_progress = 0.0f;
+      _lock_last_knob_x = -1;
       bsp_set_idle_dim(false);
       bsp_set_low_power_cpu(false);
       bsp_set_display_power(DisplayPowerMode::ON);
@@ -300,14 +320,11 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
       if (boot_edge) {
         _boot_long_handled = true;
       }
-    } else if (_power_mode == DisplayPowerMode::AOD_DIM && (now_ms - _aod_enter_ms) >= 30000UL) {
+    } else if (_power_mode == DisplayPowerMode::AOD_DIM &&
+               (now_ms - _aod_enter_ms) >= (_sleep_idx == 4 ? 10000UL : 30000UL)) {
       _power_mode = DisplayPowerMode::PANEL_OFF;
       _panel_off_ms = now_ms;
       bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
-    } else if (_power_mode == DisplayPowerMode::PANEL_OFF && _sleep_idx == 4 && !_timer_running &&
-               bsp_batt_get_power_state() == PowerState::BATTERY && (now_ms - _panel_off_ms) >= 180000UL) {
-      ble_stop();
-      bsp_enter_deep_sleep();
     }
     _prev_touch = touch.pressed;
     _prev_boot = boot_pressed;
@@ -329,8 +346,78 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
 
   _last_touch = touch;
 
+  if (_locked) {
+    if (_timer_alarm_active || call_active) {
+      _locked = false;
+      _lock_drag = false;
+      _lock_progress = 0.0f;
+      requestFullRedraw();
+    } else {
+      bool lock_sleep_btn = (boot_pressed && !_boot_long_handled && (now_ms - _boot_press_ms) >= 800UL) ||
+                            (boot_released && !_boot_long_handled);
+      if (lock_sleep_btn) {
+        _boot_long_handled = true;
+        _lock_drag = false;
+        _lock_progress = 0.0f;
+        _power_mode = DisplayPowerMode::PANEL_OFF;
+        _panel_off_ms = now_ms;
+        bsp_set_idle_dim(false);
+        bsp_set_low_power_cpu(true);
+        bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
+        _prev_touch = touch.pressed;
+        _prev_boot = boot_pressed;
+        return;
+      }
+
+      bool lock_just_pressed = touch.pressed && !_prev_touch;
+      if (lock_just_pressed && touch.x >= 72 && touch.x <= 168 && touch.y >= 294 && touch.y <= 398) {
+        _lock_drag = true;
+      }
+      if (_lock_drag && touch.pressed) {
+        float p = (float)(touch.x - 113) / 240.0f;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        _lock_progress = p;
+        _last_activity_ms = now_ms;
+        bsp_set_low_power_cpu(false);
+        if (_lock_progress >= 0.82f) {
+          _locked = false;
+          _lock_drag = false;
+          _lock_progress = 0.0f;
+          _wake_swallow_touch = true;
+          audio_play(SoundId::CLICK);
+          requestFullRedraw();
+          _prev_touch = touch.pressed;
+          _prev_boot = boot_pressed;
+          return;
+        }
+      } else if (_lock_drag) {
+        _lock_drag = false;
+        _lock_progress = 0.0f;
+        requestSingleRedraw();
+      } else {
+        uint32_t lock_timeout_ms = ble_has_active_popup(now_ms) ? 8000UL : 6000UL;
+        if ((now_ms - _last_activity_ms) >= lock_timeout_ms) {
+          _lock_drag = false;
+          _lock_progress = 0.0f;
+          _power_mode = DisplayPowerMode::PANEL_OFF;
+          _panel_off_ms = now_ms;
+          bsp_set_idle_dim(false);
+          bsp_set_low_power_cpu(true);
+          bsp_set_display_power(DisplayPowerMode::PANEL_OFF);
+        }
+      }
+      _prev_touch = touch.pressed;
+      _prev_boot = boot_pressed;
+      return;
+    }
+  }
+
   if (boot_pressed && !_boot_long_handled && (now_ms - _boot_press_ms) >= 800UL) {
     _boot_long_handled = true;
+    _locked = true;
+    _lock_drag = false;
+    _lock_progress = 0.0f;
     _power_mode = DisplayPowerMode::PANEL_OFF;
     _panel_off_ms = now_ms;
     _dial_dragging = false;
@@ -512,6 +599,9 @@ void AppUI::update(float dt_sec, uint32_t now_ms, const TouchState &touch, bool 
       (now_ms - _last_activity_ms) >= (uint32_t)timeout_s * 1000UL) {
     _power_mode = DisplayPowerMode::AOD_DIM;
     _aod_enter_ms = now_ms;
+    _locked = true;
+    _lock_drag = false;
+    _lock_progress = 0.0f;
     _dial_dragging = false;
     _timer_ring_dragging = false;
     _media_vol_dragging = false;
@@ -537,8 +627,17 @@ bool AppUI::eyesAnimating() const {
 }
 
 uint16_t AppUI::recommendedFrameDelayMs(uint32_t now_ms) const {
-  if (_power_mode != DisplayPowerMode::ON) {
-    return 200;
+  if (ble_has_pending_work()) {
+    return 100;
+  }
+  if (_power_mode == DisplayPowerMode::PANEL_OFF) {
+    return (_timer_running || _timer_alarm_active) ? 1000 : 5000;
+  }
+  if (_power_mode == DisplayPowerMode::AOD_DIM) {
+    return 500;
+  }
+  if (_locked) {
+    return _lock_drag ? 16 : 200;
   }
   bool active_anim = _last_touch.pressed || (_bounce_amt > 0.01f) || (_blink_amt > 0.01f) ||
                      _timer_alarm_active || (_timer_flash_btn != 0) ||
@@ -1062,6 +1161,9 @@ void AppUI::updateSettings(uint32_t now_ms, const TouchState &touch, bool just_r
     }
     // Row 3: ПОГАСИТЬ (128, 324, 210, 50)
     if (hitRect(tap_x, tap_y, 128, 324, 210, 50)) {
+      _locked = true;
+      _lock_drag = false;
+      _lock_progress = 0.0f;
       _power_mode = DisplayPowerMode::PANEL_OFF;
       _panel_off_ms = now_ms;
       _dial_dragging = false;
@@ -1131,6 +1233,21 @@ DirtyBand AppUI::render(GfxCanvas &canvas, uint32_t now_ms) {
     renderIncomingCall(canvas, now_ms);
     if (_full_redraw_frames > 0) _full_redraw_frames--;
     return { 0, LCD_HEIGHT };
+  }
+
+  if (_locked) {
+    int16_t knob_x = 113 + (int16_t)roundf(_lock_progress * 240.0f);
+    uint8_t unread = ble_get_unread_count();
+    if (_full_redraw_frames > 0 || knob_x != _lock_last_knob_x ||
+        unread != _lock_last_unread || cur_min != _lock_last_min) {
+      _lock_last_knob_x = knob_x;
+      _lock_last_unread = unread;
+      _lock_last_min = cur_min;
+      renderLockScreen(canvas, now_ms);
+      if (_full_redraw_frames > 0) _full_redraw_frames--;
+      return { 0, LCD_HEIGHT };
+    }
+    return { 0, 0 };
   }
 
   if (_weather_popup) {
@@ -1460,6 +1577,81 @@ void AppUI::renderAod(GfxCanvas &canvas) {
   canvas.drawTextCentered(233 + ox, 336 + oy, "ТАП - ПРОБУДИТЬ", rgb565(52, 62, 78), 1);
 }
 
+void AppUI::renderLockScreen(GfxCanvas &canvas, uint32_t now_ms) {
+  (void)now_ms;
+  canvas.clear(0);
+
+  uint8_t hh = 0, mm = 0, ss = 0;
+  bsp_time_get(hh, mm, ss);
+  uint16_t accent = moodColor(_mood);
+
+  // Top battery % + BT status dot
+  char bat_txt[16];
+  uint16_t bat_col = formatBatteryBadge(bat_txt, sizeof(bat_txt), bsp_batt_get_percent(), bsp_batt_get_power_state());
+  canvas.drawTextCentered(225, 48, bat_txt, bat_col, 2);
+  int16_t bw = canvas.measureTextWidth(bat_txt, 2);
+  uint16_t bt_dot = ble_is_chronos_ready() ? rgb565(65, 195, 255)
+                  : ble_is_connected()     ? rgb565(255, 185, 50)
+                                           : rgb565(75, 86, 102);
+  canvas.fillCircle(225 + bw / 2 + 12, 55, 4, bt_dot);
+
+  char dline[24];
+  if (formatDateRu(dline, sizeof(dline))) {
+    canvas.drawTextCentered(233, 88, dline, rgb565(130, 152, 180), 2);
+  }
+
+  canvas.drawBigTime(233, 152, hh, mm, rgb565(235, 244, 255), true);
+
+  // Compact middle preview: unread notification or weather
+  uint8_t unread = ble_get_unread_count();
+  BleNotification n = {};
+  BleWeather w = {};
+  if (unread > 0 && ble_get_notification(0, n)) {
+    canvas.fillRoundRect(78, 228, 310, 54, 16, rgb565(22, 28, 40));
+    canvas.drawRoundRect(78, 228, 310, 54, 16, rgb565(235, 175, 55));
+    char hdr[40];
+    snprintf(hdr, sizeof(hdr), "#%u  %.18s", (unsigned)unread, n.app[0] ? n.app : "УВЕД.");
+    canvas.drawTextCentered(233, 236, hdr, rgb565(255, 210, 95), 1);
+    const char *body = n.title[0] ? n.title : n.message;
+    char preview[26];
+    strncpy(preview, body, sizeof(preview) - 1);
+    preview[sizeof(preview) - 1] = '\0';
+    canvas.drawTextCentered(233, 254, preview, rgb565(225, 236, 248), 2);
+  } else if (ble_get_weather(w)) {
+    char wline[32];
+    const char *cond = weatherCondLabel(w.icon);
+    if (cond[0]) {
+      snprintf(wline, sizeof(wline), "%+d°C  %s", (int)w.temp_c, cond);
+    } else {
+      snprintf(wline, sizeof(wline), "%+d°C", (int)w.temp_c);
+    }
+    canvas.drawTextCentered(233, 244, wline, rgb565(120, 215, 255), 2);
+  }
+
+  // Slide-to-unlock track (x=83, y=316, w=300, h=60, r=30)
+  int16_t knob_x = 113 + (int16_t)roundf(_lock_progress * 240.0f);
+  canvas.fillRoundRect(83, 316, 300, 60, 30, rgb565(18, 24, 34));
+  int16_t fill_w = (int16_t)((knob_x - 83) + 30);
+  if (fill_w > 300) fill_w = 300;
+  if (fill_w >= 60) {
+    canvas.fillRoundRect(83, 316, fill_w, 60, 30, blend565(rgb565(18, 24, 34), accent, 110));
+  }
+  canvas.drawRoundRect(83, 316, 300, 60, 30, _lock_drag ? accent : rgb565(64, 82, 108));
+
+  if (_lock_progress < 0.65f) {
+    uint8_t txt_a = (uint8_t)((1.0f - _lock_progress / 0.65f) * 200.0f);
+    uint16_t txt_col = blend565(rgb565(18, 24, 34), rgb565(200, 220, 245), txt_a);
+    canvas.drawTextCentered(248, 339, "РАЗБЛОК. >>>", txt_col, 2);
+  }
+
+  uint16_t knob_bg = _lock_drag ? accent : rgb565(230, 240, 255);
+  uint16_t arrow_col = rgb565(12, 18, 28);
+  canvas.fillCircle(knob_x, 346, 25, knob_bg);
+  canvas.fillTriangle(knob_x - 6, 336, knob_x - 6, 356, knob_x + 10, 346, arrow_col);
+
+  canvas.drawTextCentered(233, 396, "СВАЙП ВПРАВО", rgb565(72, 84, 102), 1);
+}
+
 static void drawWrapArc(GfxCanvas &canvas, int16_t cx, int16_t cy, int16_t r_out, int16_t r_in,
                         float start_deg, float sweep_deg, uint16_t color) {
   if (sweep_deg <= 0.5f) return;
@@ -1592,7 +1784,7 @@ void AppUI::renderClock(GfxCanvas &canvas, bool full_frame) {
       snprintf(wtxt, sizeof(wtxt), "%d°C", (int)temp_c);
       uint16_t tcol = (temp_c >= 65) ? rgb565(255, 165, 60) : rgb565(235, 245, 255);
       canvas.drawTextCentered(233, WY - 4, wtxt, tcol, 2);
-      snprintf(wtxt, sizeof(wtxt), "R%uК", (unsigned)(ESP.getFreeHeap() / 1024u));
+      snprintf(wtxt, sizeof(wtxt), "SLP %u%%", (unsigned)bsp_pm_sleep_pct());
       canvas.drawTextCentered(233, WY + 20, wtxt, rgb565(120, 235, 170), 1);
     }
 

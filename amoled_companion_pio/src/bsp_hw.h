@@ -67,6 +67,27 @@ bool bsp_pm_is_enabled(void);
 /** Return true if Auto Light Sleep is currently armed (not blocked by USB guard). */
 bool bsp_pm_ls_armed(void);
 
+/** Register the main Arduino loop task handle so ISRs and BLE can wake it immediately. */
+void bsp_register_loop_task(void *task_handle);
+
+/** Immediately wake the main loop task from sleep/delay. */
+void bsp_wake_loop(void);
+
+/** Return true if USB-Serial/JTAG host is currently attached. */
+bool bsp_usb_connected(void);
+
+/** Return rolling 10-second Light Sleep residency percentage (0..100). */
+uint8_t bsp_pm_sleep_pct(void);
+
+/** Return cumulative Light Sleep entry count since boot. */
+uint32_t bsp_pm_sleep_count(void);
+
+/** Return cumulative Light Sleep duration in microseconds since boot. */
+uint64_t bsp_pm_sleep_us(void);
+
+/** Print PM sleep stats and active esp_pm_dump_locks() to stdout. */
+void bsp_pm_dump_diagnostics(void);
+
 /** Power off panel + LED and enter ESP32 Deep Sleep (BOOT button wakes). */
 void bsp_enter_deep_sleep(void);
 

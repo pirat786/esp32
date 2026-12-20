@@ -12,6 +12,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <driver/spi_master.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_io.h>
@@ -88,6 +89,39 @@ static bool s_last_pct_chg = false;
 static portMUX_TYPE s_touch_mux = portMUX_INITIALIZER_UNLOCKED;
 static TouchState s_touch_shared = {};
 static SemaphoreHandle_t s_touch_int_sem = nullptr;
+DRAM_ATTR static TaskHandle_t s_loop_task = nullptr;
+
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+DRAM_ATTR static volatile uint64_t s_ls_acc_us = 0;
+DRAM_ATTR static volatile uint32_t s_ls_cnt = 0;
+static uint8_t s_ls_pct = 0;
+static uint64_t s_ls_win_acc_prev = 0;
+static int64_t s_ls_win_ts_prev = 0;
+
+static esp_err_t IRAM_ATTR on_ls_exit_cb(int64_t sleep_time_us, void *arg) {
+  (void)arg;
+  if (sleep_time_us > 0) {
+    s_ls_acc_us += (uint64_t)sleep_time_us;
+  }
+  s_ls_cnt++;
+  return ESP_OK;
+}
+#endif
+
+static void IRAM_ATTR wake_loop_isr(BaseType_t *hp_woken) {
+  if (s_loop_task != nullptr) {
+    vTaskNotifyGiveFromISR(s_loop_task, hp_woken);
+  }
+}
+
+static void IRAM_ATTR on_boot_btn_isr(void *arg) {
+  (void)arg;
+  BaseType_t hp_woken = pdFALSE;
+  wake_loop_isr(&hp_woken);
+  if (hp_woken == pdTRUE) {
+    portYIELD_FROM_ISR();
+  }
+}
 
 static void IRAM_ATTR on_touch_int_isr(void *arg) {
   (void)arg;
@@ -95,6 +129,7 @@ static void IRAM_ATTR on_touch_int_isr(void *arg) {
   if (s_touch_int_sem != nullptr) {
     xSemaphoreGiveFromISR(s_touch_int_sem, &hp_woken);
   }
+  wake_loop_isr(&hp_woken);
   if (hp_woken == pdTRUE) {
     portYIELD_FROM_ISR();
   }
@@ -146,10 +181,12 @@ static void display_flush_task(void *arg) {
     if (s_disp_mode_dirty || req_mode != applied_mode) {
       s_disp_mode_dirty = false;
       if (req_mode == DisplayPowerMode::PANEL_OFF && applied_mode != DisplayPowerMode::PANEL_OFF) {
+        apply_brightness_hw(0);
         esp_lcd_panel_disp_on_off(panel_handle, false);
         vTaskDelay(pdMS_TO_TICKS(10));
         uint32_t slpin_cmd = (0x02UL << 24) | (0x10UL << 8);
         esp_lcd_panel_io_tx_param(io_handle, slpin_cmd, nullptr, 0);
+        vTaskDelay(pdMS_TO_TICKS(5));
       } else if (req_mode != DisplayPowerMode::PANEL_OFF && applied_mode == DisplayPowerMode::PANEL_OFF) {
         uint32_t slpout_cmd = (0x02UL << 24) | (0x11UL << 8);
         esp_lcd_panel_io_tx_param(io_handle, slpout_cmd, nullptr, 0);
@@ -211,6 +248,7 @@ static void touch_poll_task(void *arg) {
   int16_t cur_x = 0;
   int16_t cur_y = 0;
   bool swiped = false;
+  uint8_t sleep_touch_confirm = 0;
 
   while (true) {
     uint8_t reg = 0x02;
@@ -233,6 +271,12 @@ static void touch_poll_task(void *arg) {
     }
 
     if (raw_pressed) {
+      if (s_disp_mode != DisplayPowerMode::ON && !active) {
+        if (++sleep_touch_confirm < 2) {
+          vTaskDelay(pdMS_TO_TICKS(15));
+          continue;
+        }
+      }
       if (!active) {
         active = true;
         start_x = x;
@@ -265,6 +309,7 @@ static void touch_poll_task(void *arg) {
         s_touch_shared.swipe_dir = detected_swipe;
       }
       portEXIT_CRITICAL(&s_touch_mux);
+      bsp_wake_loop();
     } else if (active) {
       if ((now_ms - last_seen_ms) >= 45) {
         bool is_tap = (!swiped && abs(cur_x - start_x) < 30 && abs(cur_y - start_y) < 30);
@@ -277,11 +322,20 @@ static void touch_poll_task(void *arg) {
           s_touch_shared.tap_y = start_y;
         }
         portEXIT_CRITICAL(&s_touch_mux);
+        if (is_tap) bsp_wake_loop();
       }
+    } else {
+      sleep_touch_confirm = 0;
     }
 
     if (active || (last_seen_ms != 0 && (now_ms - last_seen_ms) < 2000)) {
       vTaskDelay(pdMS_TO_TICKS(10));
+    } else if (s_disp_mode == DisplayPowerMode::PANEL_OFF) {
+      if (s_touch_int_sem) {
+        xSemaphoreTake(s_touch_int_sem, portMAX_DELAY);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(250));
+      }
     } else if (s_disp_mode == DisplayPowerMode::ON) {
       if (s_touch_int_sem) {
         xSemaphoreTake(s_touch_int_sem, pdMS_TO_TICKS(250));
@@ -331,6 +385,12 @@ static bool init_i2c_and_touch(void) {
   gpio_set_level(TP_RST_PIN, 1);
   vTaskDelay(pdMS_TO_TICKS(200));
 
+  // Best-effort CST820 auto-sleep after 2s idle (do not modify 0xFA IrqCtl)
+  uint8_t cst_auto_sleep[2] = { 0xFE, 0x00 };
+  uint8_t cst_sleep_time[2] = { 0xF9, 2 };
+  i2c_master_transmit(touch_dev, cst_auto_sleep, 2, 20);
+  i2c_master_transmit(touch_dev, cst_sleep_time, 2, 20);
+
   s_touch_int_sem = xSemaphoreCreateBinary();
   gpio_config_t tp_int_cfg = {};
   tp_int_cfg.intr_type = GPIO_INTR_NEGEDGE;
@@ -342,6 +402,7 @@ static bool init_i2c_and_touch(void) {
   esp_err_t isr_err = gpio_install_isr_service(0);
   if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
     gpio_isr_handler_add(TP_INT_PIN, on_touch_int_isr, nullptr);
+    gpio_isr_handler_add(BOOT_BTN_PIN, on_boot_btn_isr, nullptr);
   }
 
   xTaskCreatePinnedToCore(touch_poll_task, "touch_poll", 3072, nullptr, 4, nullptr, 0);
@@ -353,9 +414,16 @@ static void init_gpio_and_adc(void) {
 
   gpio_config_t in_cfg = {};
   in_cfg.mode = GPIO_MODE_INPUT;
-  in_cfg.pin_bit_mask = (1ULL << BAT_STAT_PIN) | (1ULL << BOOT_BTN_PIN);
+  in_cfg.pin_bit_mask = (1ULL << BAT_STAT_PIN);
   in_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
   gpio_config(&in_cfg);
+
+  gpio_config_t btn_cfg = {};
+  btn_cfg.intr_type = GPIO_INTR_NEGEDGE;
+  btn_cfg.mode = GPIO_MODE_INPUT;
+  btn_cfg.pin_bit_mask = (1ULL << BOOT_BTN_PIN);
+  btn_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+  gpio_config(&btn_cfg);
 
   adc_oneshot_unit_init_cfg_t unit_cfg = {};
   unit_cfg.unit_id = ADC_UNIT_1;
@@ -398,6 +466,10 @@ static bool init_display(void) {
   buscfg.data1_io_num = LCD_D1_PIN;
   buscfg.data2_io_num = LCD_D2_PIN;
   buscfg.data3_io_num = LCD_D3_PIN;
+  buscfg.data4_io_num = -1;
+  buscfg.data5_io_num = -1;
+  buscfg.data6_io_num = -1;
+  buscfg.data7_io_num = -1;
   buscfg.max_transfer_sz = DMA_BUF_BYTES + 64;
   buscfg.flags = SPICOMMON_BUSFLAG_QUAD;
   if (spi_bus_initialize(BSP_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO) != ESP_OK) {
@@ -469,7 +541,7 @@ bool bsp_init(void) {
 #ifdef CONFIG_PM_ENABLE
   const gpio_num_t keep_pins[] = {
     LCD_RST_PIN, LCD_CS_PIN, TP_RST_PIN, TP_INT_PIN,
-    BOOT_BTN_PIN, CODEC_LDO_EN_PIN, CODEC_NS415_PA_PIN, BAT_LED_PIN
+    BOOT_BTN_PIN, BAT_STAT_PIN, CODEC_LDO_EN_PIN, CODEC_NS415_PA_PIN, BAT_LED_PIN
   };
   for (gpio_num_t pin : keep_pins) {
     gpio_sleep_sel_dis(pin);
@@ -488,6 +560,14 @@ bool bsp_init(void) {
   pm_cfg.min_freq_mhz = 40;
   pm_cfg.light_sleep_enable = true;
   s_pm_active = (esp_pm_configure(&pm_cfg) == ESP_OK);
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  if (s_pm_active) {
+    esp_pm_sleep_cbs_register_config_t cbs = {};
+    cbs.exit_cb = on_ls_exit_cb;
+    esp_pm_light_sleep_register_cbs(&cbs);
+    s_ls_win_ts_prev = esp_timer_get_time();
+  }
+#endif
 #else
   setCpuFrequencyMhz(160);
 #endif
@@ -600,6 +680,63 @@ bool bsp_pm_ls_armed(void) {
 #endif
 }
 
+void bsp_register_loop_task(void *task_handle) {
+  s_loop_task = (TaskHandle_t)task_handle;
+}
+
+void bsp_wake_loop(void) {
+  if (s_loop_task != nullptr) {
+    xTaskNotifyGive(s_loop_task);
+  }
+}
+
+bool bsp_usb_connected(void) {
+#ifdef CONFIG_PM_ENABLE
+  return usb_serial_jtag_is_connected();
+#else
+  return true;
+#endif
+}
+
+uint8_t bsp_pm_sleep_pct(void) {
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  return s_ls_pct;
+#else
+  return 0;
+#endif
+}
+
+uint32_t bsp_pm_sleep_count(void) {
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  return s_ls_cnt;
+#else
+  return 0;
+#endif
+}
+
+uint64_t bsp_pm_sleep_us(void) {
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  return s_ls_acc_us;
+#else
+  return 0;
+#endif
+}
+
+void bsp_pm_dump_diagnostics(void) {
+#ifdef CONFIG_PM_ENABLE
+  printf("[PM] active=%d usb=%d ls_armed=%d ls_cnt=%lu slp=%u%%\n",
+         s_pm_active ? 1 : 0,
+         usb_serial_jtag_is_connected() ? 1 : 0,
+         bsp_pm_ls_armed() ? 1 : 0,
+         (unsigned long)bsp_pm_sleep_count(),
+         (unsigned)bsp_pm_sleep_pct());
+  esp_pm_dump_locks(stdout);
+  fflush(stdout);
+#else
+  Serial.println("[PM] disabled");
+#endif
+}
+
 static float effective_drain_pph(void) {
   float base = 14.0f + ((float)current_brightness / 100.0f) * 16.0f;
   if (!s_drain_calibrated) return base;
@@ -666,6 +803,21 @@ void bsp_service_persistence(uint32_t now_ms) {
     }
   }
 #endif
+#ifdef CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  int64_t now_us = esp_timer_get_time();
+  if (now_us - s_ls_win_ts_prev >= 10000000LL) {
+    uint64_t cur_acc = s_ls_acc_us;
+    uint64_t delta_sleep = cur_acc - s_ls_win_acc_prev;
+    int64_t delta_wall = now_us - s_ls_win_ts_prev;
+    s_ls_win_acc_prev = cur_acc;
+    s_ls_win_ts_prev = now_us;
+    if (delta_wall > 0) {
+      uint32_t pct = (uint32_t)((delta_sleep * 100ULL) / (uint64_t)delta_wall);
+      if (pct > 100) pct = 100;
+      s_ls_pct = (uint8_t)pct;
+    }
+  }
+#endif
   if (s_nvs_dirty && s_prefs_ready && (now_ms - s_bright_change_ms >= 600)) {
     s_nvs_dirty = false;
     s_prefs.putUChar("bright", current_brightness);
@@ -699,7 +851,8 @@ uint16_t bsp_batt_get_mv(void) {
   if (!adc1_handle) return 0;
 
   uint32_t now = millis();
-  if (!has_ema || (now - last_sample_ms >= 3000)) {
+  uint32_t interval_ms = (s_disp_mode == DisplayPowerMode::PANEL_OFF) ? 30000UL : 3000UL;
+  if (!has_ema || (now - last_sample_ms >= interval_ms)) {
     last_sample_ms = now;
     int32_t sum = 0;
     int valid = 0;
@@ -828,7 +981,24 @@ PowerState bsp_batt_get_power_state(void) {
 }
 
 bool bsp_batt_is_charging(void) {
-  return gpio_get_level(BAT_STAT_PIN) == 0;
+  static bool init = false;
+  static bool debounced = false;
+  static bool last_raw = false;
+  static uint32_t change_ms = 0;
+  bool raw = (gpio_get_level(BAT_STAT_PIN) == 0);
+  uint32_t now = millis();
+  if (!init) {
+    init = true;
+    debounced = raw;
+    last_raw = raw;
+    change_ms = now;
+  } else if (raw != last_raw) {
+    last_raw = raw;
+    change_ms = now;
+  } else if (debounced != raw && (now - change_ms) >= 250UL) {
+    debounced = raw;
+  }
+  return debounced;
 }
 
 uint16_t bsp_batt_est_minutes(void) {
@@ -851,6 +1021,9 @@ int8_t bsp_chip_temp_c(void) {
   static int8_t cached = 0;
   static bool has_temp = false;
   uint32_t now = millis();
+  if (has_temp && s_disp_mode == DisplayPowerMode::PANEL_OFF) {
+    return cached;
+  }
   if (!has_temp || (now - last_ms >= 5000UL)) {
     last_ms = now;
     float tc = temperatureRead();
@@ -904,6 +1077,8 @@ void bsp_enter_deep_sleep(void) {
     Serial.flush();
   }
   delay(50);
+  rtc_gpio_pullup_en(BOOT_BTN_PIN);
+  rtc_gpio_pulldown_dis(BOOT_BTN_PIN);
   esp_sleep_enable_ext0_wakeup(BOOT_BTN_PIN, 0);
   esp_deep_sleep_start();
 }

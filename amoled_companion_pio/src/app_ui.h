@@ -29,6 +29,9 @@ public:
   const char *currentScreenName() const;
   bool isSleeping() const { return _power_mode != DisplayPowerMode::ON; }
   uint8_t powerModeCode() const { return (uint8_t)_power_mode; }
+  const char *lastWakeReason() const { return _last_wake_reason; }
+  uint8_t sleepIdx() const { return _sleep_idx; }
+  bool isLocked() const { return _locked; }
   uint16_t recommendedFrameDelayMs(uint32_t now_ms) const;
 
 private:
@@ -42,6 +45,7 @@ private:
   uint32_t _boot_press_ms = 0;
   bool _boot_long_handled = false;
   bool _last_charging = false;
+  const char *_last_wake_reason = "BOOT";
 
   // Auto-dim / 2-stage AOD -> PanelOff sleep state
   uint8_t _sleep_idx = 2; // 0=OFF, 1=15s, 2=30s, 3=60s, 4=ECO(deep sleep)
@@ -49,6 +53,14 @@ private:
   uint32_t _aod_enter_ms = 0;
   uint32_t _panel_off_ms = 0;
   uint32_t _last_activity_ms = 0;
+
+  // Pocket-proof slide-to-unlock lock screen state
+  bool _locked = false;
+  bool _lock_drag = false;
+  float _lock_progress = 0.0f;
+  int16_t _lock_last_knob_x = -1;
+  uint8_t _lock_last_unread = 255;
+  int _lock_last_min = -1;
 
   // Screen 0: Companion Eyes
   uint8_t _mood = 0;
@@ -180,6 +192,7 @@ private:
   void renderClock(GfxCanvas &canvas, bool full_frame);
   void renderSettings(GfxCanvas &canvas);
   void renderAod(GfxCanvas &canvas);
+  void renderLockScreen(GfxCanvas &canvas, uint32_t now_ms);
   void renderIncomingCall(GfxCanvas &canvas, uint32_t now_ms);
   void renderWeatherPopup(GfxCanvas &canvas);
   void renderNavOverlay(GfxCanvas &canvas);

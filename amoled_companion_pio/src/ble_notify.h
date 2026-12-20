@@ -74,6 +74,9 @@ void ble_init(void);
 /** Run BLE loop, apply pending phone time/weather/music updates, and send queued phone commands. */
 void ble_loop(uint32_t now_ms, uint8_t batt_pct, bool charging);
 
+/** Return true if BLE has queued callbacks, events, or staged notifications awaiting processing. */
+bool ble_has_pending_work(void);
+
 /** Return true if a BLE client is currently connected. */
 bool ble_is_connected(void);
 

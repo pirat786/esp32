@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include "board_config.h"
 #include "bsp_hw.h"
@@ -6,6 +7,7 @@
 #include "app_ui.h"
 #include "ble_notify.h"
 #include "bsp_audio.h"
+#include "pwr_log.h"
 
 static GfxCanvas *g_canvas = nullptr;
 static AppUI g_app;
@@ -18,6 +20,21 @@ static float g_fps = 0.0f;
 static uint64_t g_perf_busy_us = 0;
 static uint64_t g_perf_render_us = 0;
 static uint32_t g_perf_render_cnt = 0;
+
+static const char *resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "PWR";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_USB:       return "USB";
+    default:                return "OTH";
+  }
+}
 
 static const char *powerStateStr(PowerState s) {
   switch (s) {
@@ -34,6 +51,7 @@ void setup() {
   delay(500);
 
   Serial.println("[AMOLED] Initializing Waveshare ESP32-S3-Touch-AMOLED-1.43C...");
+  bsp_register_loop_task((void *)xTaskGetCurrentTaskHandle());
   if (!bsp_init()) {
     Serial.println("[AMOLED] ERROR: bsp_init() failed!");
     while (true) {
@@ -44,6 +62,7 @@ void setup() {
   g_canvas = new GfxCanvas(bsp_get_draw_buffer(), LCD_WIDTH, LCD_HEIGHT);
   g_app.init();
   bsp_time_init_from_str(__TIME__);
+  pwr_log_init((uint8_t)esp_reset_reason());
 
   bool audio_ok = audio_init();
   Serial.printf("[AUDIO] %s\n", audio_ok ? "ES8311 OK" : "FAIL");
@@ -59,7 +78,9 @@ void setup() {
 
   uint8_t hh = 0, mm = 0, ss = 0;
   bsp_time_get(hh, mm, ss);
-  Serial.printf("[AMOLED] Boot OK | Flash: %u MB | PSRAM: %.2f MB free | Bat: %u mV (%u%%, %s) | Bright: %u%% | Time: %02u:%02u:%02u\n",
+  Serial.printf("[AMOLED] Boot OK | Rst=%s | SlpIdx=%u | Flash: %u MB | PSRAM: %.2f MB free | Bat: %u mV (%u%%, %s) | Bright: %u%% | Time: %02u:%02u:%02u\n",
+                resetReasonStr(esp_reset_reason()),
+                (unsigned)g_app.sleepIdx(),
                 (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
                 (float)ESP.getFreePsram() / (1024.0f * 1024.0f),
                 bsp_batt_get_mv(),
@@ -92,6 +113,12 @@ static void pollSerialCommands() {
           } else if (Serial.availableForWrite() >= 32) {
             Serial.println("[AUDIO] Muted");
           }
+        } else if (strcmp(buf, "PM") == 0) {
+          bsp_pm_dump_diagnostics();
+        } else if (strcmp(buf, "LOG") == 0) {
+          pwr_log_dump();
+        } else if (strcmp(buf, "LOGCLR") == 0) {
+          pwr_log_clear();
         } else if (sscanf(buf, "TIME=%u:%u:%u", &h, &m, &s) == 3) {
           bsp_time_set((uint8_t)h, (uint8_t)m, (uint8_t)s);
           if (Serial.availableForWrite() >= 48) {
@@ -122,6 +149,7 @@ void loop() {
   bool boot_btn = bsp_boot_button_pressed();
 
   g_app.update(dt, now, touch, boot_btn);
+  pwr_log_tick(now, g_app.powerModeCode(), ble_is_connected());
   g_canvas->setBuffer(bsp_get_draw_buffer());
   int64_t tr0_us = esp_timer_get_time();
   DirtyBand band = g_app.render(*g_canvas, now);
@@ -152,15 +180,16 @@ void loop() {
     g_perf_render_us = 0;
     g_perf_render_cnt = 0;
 
-    if (Serial.availableForWrite() >= 96) {
+    if (bsp_usb_connected() && Serial.availableForWrite() >= 96) {
       uint8_t hh = 0, mm = 0, ss = 0;
       bsp_time_get(hh, mm, ss);
       const char *ble_st = ble_is_chronos_ready() ? "CHRONOS" : (ble_is_connected() ? "RAW" : "ADV");
-      Serial.printf("[AMOLED] Screen=%s FPS=%.1f Cpu=%u LS=%u Temp=%dC Dim=%u SPI=%.1fKB/s Rend=%luus Act=%.1f%% Time=%02u:%02u:%02u BLE=%s Pwr=%u Bat=%umV(%u%%,%s) Drain=%u%%/h Bright=%u%%\n",
+      Serial.printf("[AMOLED] Screen=%s FPS=%.1f Cpu=%u LS=%u Slp=%u%% Temp=%dC Dim=%u SPI=%.1fKB/s Rend=%luus Act=%.1f%% Time=%02u:%02u:%02u BLE=%s Pwr=%u Wake=%s SlpIdx=%u Bat=%umV(%u%%,%s) Drain=%u%%/h Bright=%u%%\n",
                     g_app.currentScreenName(),
                     g_fps,
                     (unsigned)getCpuFrequencyMhz(),
                     bsp_pm_ls_armed() ? 1u : 0u,
+                    (unsigned)bsp_pm_sleep_pct(),
                     (int)bsp_chip_temp_c(),
                     bsp_is_idle_dim() ? 1u : 0u,
                     spi_kbps,
@@ -169,6 +198,8 @@ void loop() {
                     hh, mm, ss,
                     ble_st,
                     (unsigned)g_app.powerModeCode(),
+                    g_app.lastWakeReason(),
+                    (unsigned)g_app.sleepIdx(),
                     bsp_batt_get_mv(),
                     bsp_batt_get_percent(),
                     powerStateStr(bsp_batt_get_power_state()),
@@ -181,7 +212,7 @@ void loop() {
   uint32_t target_ms = g_app.recommendedFrameDelayMs(now);
   int64_t elapsed_ms = (esp_timer_get_time() - t0_us) / 1000LL;
   if (elapsed_ms < (int64_t)target_ms) {
-    vTaskDelay(pdMS_TO_TICKS((uint32_t)(target_ms - elapsed_ms)));
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)(target_ms - elapsed_ms)));
   } else {
     taskYIELD();
   }
